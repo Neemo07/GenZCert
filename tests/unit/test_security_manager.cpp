@@ -332,6 +332,45 @@ TEST_CASE("Massive packets split, frame, and reassemble like C#") {
   }
 }
 
+TEST_CASE("Recv rejects a massive payload that exceeds the 8 MiB cap") {
+  // D-30: endless mode-0 continuation frames must not grow the buffer forever.
+  constexpr std::size_t kMassiveCap = 8 * 1024 * 1024;
+  constexpr std::size_t kPartData = 0x7FFE;  // 0x7FFF frame payload minus the mode byte
+
+  SecurityManager receiver;
+  receiver.set_test_state(flags_of(false, false), 0, 0, 0, false, false);
+
+  // Mode 1 starts the message: mode, part count, contained opcode.
+  const std::vector<std::uint8_t> header{1, 0xFF, 0xFF, 0x0D, 0x60};
+  const std::vector<std::uint8_t> header_frame = receiver.format_packet(0x600D, header, false);
+  receiver.recv(header_frame, 0, header_frame.size());
+  CHECK_EQ(receiver.massive_count(), static_cast<std::uint16_t>(0xFFFF));
+
+  // Mode 0 continuation parts, each at the maximum frame payload size.
+  std::vector<std::uint8_t> part(kPartData + 1, 0x5A);
+  part[0] = 0;
+  const std::vector<std::uint8_t> part_frame = receiver.format_packet(0x600D, part, false);
+
+  const std::size_t frames_before_cap = kMassiveCap / kPartData;
+  for (std::size_t index = 0; index < frames_before_cap; ++index) {
+    receiver.recv(part_frame, 0, part_frame.size());
+  }
+  const Packet* accumulated = receiver.massive_packet();
+  CHECK(accumulated != nullptr);
+  if (accumulated != nullptr) {
+    CHECK_EQ(accumulated->bytes().size(), frames_before_cap * kPartData);
+  }
+
+  bool threw = false;
+  try {
+    receiver.recv(part_frame, 0, part_frame.size());
+  } catch (const SecurityException& error) {
+    threw = std::string(error.what()) ==
+            "SecurityManager::Recv->The massive packet exceeds the 8 MiB limit.";
+  }
+  CHECK(threw);
+}
+
 TEST_CASE("Server role queues 0x5000 flag 0x01 and waits for 0x9000") {
   FixedRandomSource source(0x5A);
   SecurityManager manager(source);

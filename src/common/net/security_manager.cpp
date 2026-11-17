@@ -18,6 +18,9 @@ namespace {
 
 constexpr std::size_t kReceiveBufferLength = 8192;
 constexpr std::size_t kMassiveChunkSize = 4089;
+/// D-30: the C# original accumulated 0x600D continuation parts without a
+/// limit, so a peer could grow the buffer until the process died.
+constexpr std::size_t kMassivePayloadCap = 8 * 1024 * 1024;
 
 /// `Buffer.BlockCopy` for possibly overlapping byte ranges.
 void copy_bytes(std::span<const std::uint8_t> source, std::span<std::uint8_t> destination,
@@ -898,6 +901,11 @@ void SecurityManager::recv(const TransferBuffer& raw_buffer) {
       } else {
         if (!has_massive_packet_) {
           throw SecurityException("SecurityManager::Recv->A malformed 0x600D packet was received.");
+        }
+        const std::size_t part_size = static_cast<std::size_t>(packet_size - 1);
+        if (massive_packet_.bytes().size() + part_size > kMassivePayloadCap) {
+          throw SecurityException(
+              "SecurityManager::Recv->The massive packet exceeds the 8 MiB limit.");
         }
         massive_packet_.write_bytes(packet.read_bytes(packet_size - 1));
         --massive_count_;
