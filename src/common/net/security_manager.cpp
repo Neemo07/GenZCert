@@ -814,6 +814,15 @@ void SecurityManager::recv(const TransferBuffer& raw_buffer) {
     }
 
     packet_size = load_le16(bytes.data());
+    if ((packet_size & 0x8000) != 0) {
+      // Only the plaintext path can still carry the encrypted flag here: the
+      // Blowfish branch above rewrote the header to its plain length. A peer
+      // that sets the flag in a session without a key is rejected explicitly,
+      // so the failure stays inside the documented SecurityException contract
+      // instead of surfacing as std::out_of_range from the Packet constructor
+      // (D-33). The connection is dropped either way.
+      throw SecurityException("SecurityManager::Recv->Encrypted frame without Blowfish.");
+    }
     const std::uint16_t packet_opcode = load_le16(bytes.data() + 2);
     const std::uint8_t packet_security_count = bytes[4];
     const std::uint8_t packet_security_crc = bytes[5];
