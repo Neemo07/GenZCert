@@ -196,20 +196,31 @@ build\msvc-debug\Debug\GenZCert.exe
   every node and link either way. A usable pill lifts to a light accent tint under
   the pointer; a disabled one keeps its disabled colours (PRD D-22).
 - The log panel has a search field and a type filter (`All types`,
-  `Notifications`, `Warnings`), and the header counts the entries it shows.
+  `Notifications`, `Warnings`), and the header counts the entries it shows. Its
+  rows scroll in a band below the column header, with a drawn scroll bar: the
+  wheel scrolls the list while the pointer is over the panel (and still zooms the
+  map elsewhere), a press on the track jumps, and the thumb can be dragged. The
+  bar hides when every visible entry fits (PRD D-31).
 - Read-only with respect to the database: it never writes one.
 
 ## Configuration editor
 
 `GenZCertConfigEditor.exe` is a window companion. It edits the same
-`Config/Certification.json` the server reads and browses the certification
-database; it never starts the server or binds a port.
+`Config/Certification.json` the server reads, browses the certification
+database, and can start or restart the server; it never binds a port itself.
 
 ```powershell
 build\msvc-debug\Debug\GenZCertConfigEditor.exe
 ```
 
 - Two pages in the left rail: `Configuration` and `Database`.
+- A header button starts or restarts `GenZCert.exe`. It reads `Start GenZCert.exe`
+  when no server runs from the editor's folder and `Restart GenZCert.exe` when one
+  does. Start launches the dashboard beside the editor with that folder as its
+  working directory; Restart asks first, then closes the running server (a clean
+  `WM_CLOSE`, ending the process only if it does not exit within three seconds) and
+  launches it again. Only this folder's `GenZCert.exe` is touched, so another copy
+  elsewhere is left alone (PRD D-32).
 - Resolves `Config/Certification.json` against the working directory, the same rule
   `GenZCert.exe` uses, and prints the resolved path under the page title.
 - The form holds all nine fields: certification connection string and its ODBC
@@ -340,7 +351,8 @@ after the release gate.
   in the legacy `SILKROAD_CERTIFICATION` database, which is where they were verified.
 - The dashboard is the MSVC-only window of `GenZCert.exe` and shares its process;
   there is no separate dashboard binary. `GenZCertConfigEditor.exe` is a separate
-  MSVC-only window application (PRD D-19, D-23) and never starts the server.
+  MSVC-only window application (PRD D-19, D-23); it starts and restarts `GenZCert.exe`
+  through the header button but never binds a port itself.
 
 ## Rollback
 

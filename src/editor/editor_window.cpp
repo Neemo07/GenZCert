@@ -13,6 +13,7 @@
 #include <d2d1helper.h>
 #include <dwmapi.h>
 #include <dwrite.h>
+#include <tlhelp32.h>
 #include <wrl/client.h>
 #include <windowsx.h>
 
@@ -22,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -42,6 +44,9 @@ using replace::editor::kFieldCount;
 constexpr wchar_t kWindowClass[] = L"GenZCertConfigEditorWindow";
 constexpr wchar_t kWindowTitle[] = L"GenZCert \x2014 Configuration";
 constexpr UINT_PTR kCaretTimer = 1;
+/// Polls whether `GenZCert.exe` is running, so the header button can read
+/// `Start` or `Restart` without enumerating processes inside the paint.
+constexpr UINT_PTR kServerTimer = 2;
 
 /// Sidebar pages.
 enum class Page : int {
@@ -197,6 +202,11 @@ struct App final {
   bool save_hot = false;
   bool reload_hot = false;
   bool connect_hot = false;
+  /// True while the server button is under the pointer.
+  bool server_hot = false;
+  /// True while a `GenZCert.exe` from this editor's folder is running. Kept fresh
+  /// by `kServerTimer` so the header button reads `Start` or `Restart`.
+  bool server_running = false;
   int hot_table = -1;
   /// Which of the three maintenance buttons is under the pointer, or -1.
   int maint_hot = -1;
@@ -435,25 +445,34 @@ struct RowBoxes final {
 }
 
 /// Action buttons in the content header: `Reload` then `Save` for the form page,
-/// `Connect` for the database page. Returned in draw order.
+/// `Connect` for the database page, and the server button to their left on both
+/// pages. Returned in draw order.
 struct HeaderButtons final {
-  D2D1_RECT_F primary{};
+  D2D1_RECT_F server{};
   D2D1_RECT_F secondary{};
+  D2D1_RECT_F primary{};
 };
 
 [[nodiscard]] HeaderButtons header_buttons(D2D1_SIZE_F size, bool two) {
   const D2D1_RECT_F content = content_rect(size);
   const float top = content.top + 30.0F;
   const float right = content.right - 26.0F;
+  constexpr float kGap = 8.0F;
   HeaderButtons buttons;
   const float primary_width = 96.0F;
   buttons.primary = D2D1::RectF(right - primary_width, top, right, top + kButtonHeight);
+  float leftmost = buttons.primary.left;
   if (two) {
     const float secondary_width = 88.0F;
-    constexpr float kGap = 8.0F;
-    buttons.secondary = D2D1::RectF(buttons.primary.left - kGap - secondary_width, top,
-                                    buttons.primary.left - kGap, top + kButtonHeight);
+    buttons.secondary = D2D1::RectF(leftmost - kGap - secondary_width, top,
+                                    leftmost - kGap, top + kButtonHeight);
+    leftmost = buttons.secondary.left;
   }
+  // One width for both `Start` and `Restart`, so the row does not reflow when the
+  // server starts or stops.
+  constexpr float kServerWidth = 136.0F;
+  buttons.server = D2D1::RectF(leftmost - kGap - kServerWidth, top, leftmost - kGap,
+                               top + kButtonHeight);
   return buttons;
 }
 
@@ -818,6 +837,181 @@ void discard_device_resources(App& app) {
 void set_status(App& app, bool warning, std::string text) {
   app.status = std::move(text);
   app.status_warning = warning;
+}
+
+/// Folder holding this editor, which is also where `GenZCert.exe` is expected:
+/// the two binaries are built and run as a pair.
+[[nodiscard]] std::wstring module_directory() {
+  std::vector<wchar_t> path(32768);
+  const DWORD written =
+      GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+  if (written == 0 || written >= path.size()) {
+    return {};
+  }
+  const std::wstring full(path.data(), written);
+  const std::size_t slash = full.find_last_of(L"\\/");
+  if (slash == std::wstring::npos) {
+    return {};
+  }
+  return full.substr(0, slash);
+}
+
+[[nodiscard]] std::wstring server_executable() {
+  const std::wstring directory = module_directory();
+  return directory.empty() ? std::wstring() : directory + L"\\GenZCert.exe";
+}
+
+/// Case-insensitive comparison, because Windows paths are case-insensitive by
+/// default and a process's recorded image path keeps whatever case it was started
+/// with.
+[[nodiscard]] bool same_text(std::wstring_view left, std::wstring_view right) {
+  return left.size() == right.size() && _wcsicmp(left.data(), right.data()) == 0;
+}
+
+/// Image path a process was started from, or empty when it cannot be queried (for
+/// example a process that exited between the snapshot and the open).
+[[nodiscard]] std::wstring process_image_path(DWORD pid) {
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (process == nullptr) {
+    return {};
+  }
+  std::vector<wchar_t> path(32768);
+  DWORD length = static_cast<DWORD>(path.size());
+  std::wstring result;
+  if (QueryFullProcessImageNameW(process, 0, path.data(), &length) != FALSE) {
+    result.assign(path.data(), length);
+  }
+  CloseHandle(process);
+  return result;
+}
+
+/// Pids of `GenZCert.exe` processes started from this editor's folder. A copy of
+/// the dashboard elsewhere on the machine is not this button's business, so the
+/// image path is matched, not only the executable name.
+[[nodiscard]] std::vector<DWORD> running_servers() {
+  std::vector<DWORD> pids;
+  const std::wstring expected = server_executable();
+  if (expected.empty()) {
+    return pids;
+  }
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) {
+    return pids;
+  }
+  PROCESSENTRY32W entry{};
+  entry.dwSize = sizeof(entry);
+  if (Process32FirstW(snapshot, &entry) != FALSE) {
+    do {
+      if (same_text(entry.szExeFile, L"GenZCert.exe") &&
+          same_text(process_image_path(entry.th32ProcessID), expected)) {
+        pids.push_back(entry.th32ProcessID);
+      }
+    } while (Process32NextW(snapshot, &entry) != FALSE);
+  }
+  CloseHandle(snapshot);
+  return pids;
+}
+
+[[nodiscard]] bool server_running_now() { return !running_servers().empty(); }
+
+struct WindowSearch final {
+  DWORD pid = 0;
+  HWND window = nullptr;
+};
+
+BOOL CALLBACK find_main_window(HWND window, LPARAM context) {
+  auto* search = reinterpret_cast<WindowSearch*>(context);
+  DWORD pid = 0;
+  GetWindowThreadProcessId(window, &pid);
+  if (pid != search->pid || IsWindowVisible(window) == FALSE ||
+      GetWindow(window, GW_OWNER) != nullptr) {
+    return TRUE;
+  }
+  search->window = window;
+  return FALSE;
+}
+
+/// Ends one server process. The polite path comes first: a close message lets the
+/// dashboard take its listener down, so clients see a clean disconnect. A process
+/// that ignores it is terminated, because the operator asked for a restart and a
+/// half-closed server is worse than a dead one.
+void close_server(DWORD pid) {
+  HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid);
+  if (process == nullptr) {
+    return;
+  }
+  WindowSearch search;
+  search.pid = pid;
+  EnumWindows(find_main_window, reinterpret_cast<LPARAM>(&search));
+  if (search.window != nullptr) {
+    PostMessageW(search.window, WM_CLOSE, 0, 0);
+    if (WaitForSingleObject(process, 3000) == WAIT_OBJECT_0) {
+      CloseHandle(process);
+      return;
+    }
+  }
+  TerminateProcess(process, 0);
+  WaitForSingleObject(process, 2000);
+  CloseHandle(process);
+}
+
+/// Starts `GenZCert.exe` from this editor's folder, in that folder, so the server
+/// reads the `Config/Certification.json` beside it.
+[[nodiscard]] bool start_server(App& app) {
+  const std::wstring server = server_executable();
+  const std::wstring directory = module_directory();
+  if (server.empty() || directory.empty()) {
+    set_status(app, true, "The executable folder is unknown, so GenZCert.exe cannot be started.");
+    return false;
+  }
+  if (GetFileAttributesW(server.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    set_status(app, true, "GenZCert.exe is not next to this editor, nothing to start.");
+    return false;
+  }
+  std::wstring command = L"\"" + server + L"\"";
+  std::vector<wchar_t> buffer(command.begin(), command.end());
+  buffer.push_back(L'\0');
+  STARTUPINFOW start_info{};
+  start_info.cb = sizeof(start_info);
+  PROCESS_INFORMATION process{};
+  if (CreateProcessW(server.c_str(), buffer.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                     directory.c_str(), &start_info, &process) == FALSE) {
+    set_status(app, true, "Could not start GenZCert.exe, error " +
+                              std::to_string(GetLastError()) + ".");
+    return false;
+  }
+  CloseHandle(process.hThread);
+  CloseHandle(process.hProcess);
+  return true;
+}
+
+/// Starts the server, or restarts the copy already running. A restart drops every
+/// connected client, so it is confirmed first; a plain start is not destructive and
+/// runs immediately.
+void toggle_server(App& app) {
+  const std::vector<DWORD> pids = running_servers();
+  if (pids.empty()) {
+    if (start_server(app)) {
+      set_status(app, false, "Started GenZCert.exe.");
+    }
+    app.server_running = server_running_now();
+    return;
+  }
+  const std::wstring message =
+      L"Restart GenZCert.exe?\n\nThe running certification server closes, its clients "
+      L"disconnect, and it starts again from the same folder.";
+  if (MessageBoxW(app.window, message.c_str(), L"Restart the certification server?",
+                  MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK) {
+    set_status(app, false, "Restart cancelled.");
+    return;
+  }
+  for (const DWORD pid : pids) {
+    close_server(pid);
+  }
+  if (start_server(app)) {
+    set_status(app, false, "Restarted GenZCert.exe.");
+  }
+  app.server_running = server_running_now();
 }
 
 /// Edits the form without marking the file dirty: `saved` is the file's content,
@@ -1486,12 +1680,16 @@ void draw_scrollbar(App& app, ID2D1RenderTarget& target, const D2D1_RECT_F& trac
 void draw_header(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   const D2D1_RECT_F content = content_rect(size);
   const bool database_page = app.page == Page::database;
+  const HeaderButtons buttons = header_buttons(size, !database_page);
+  // The title and subtitle stop where the button row begins, so a long
+  // configuration path is clipped by the row instead of running under it.
+  const float text_right = buttons.server.left - 12.0F;
 
   app.solid->SetColor(rgb(palette::text));
   draw_text(target,
             database_page ? L"Certification database" : L"Configuration",
             app.fmt_title.Get(),
-            D2D1::RectF(content.left + 26.0F, content.top + 26.0F, content.right - 300.0F,
+            D2D1::RectF(content.left + 26.0F, content.top + 26.0F, text_right,
                         content.top + 54.0F),
             app.solid.Get());
 
@@ -1504,12 +1702,17 @@ void draw_header(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
           : widen_utf8(app.options.config_path.string());
   app.solid->SetColor(rgb(palette::muted));
   draw_text(target, subtitle, app.fmt_subtitle.Get(),
-            D2D1::RectF(content.left + 26.0F, content.top + 54.0F, content.right - 300.0F,
+            D2D1::RectF(content.left + 26.0F, content.top + 54.0F, text_right,
                         content.top + 74.0F),
             app.solid.Get());
 
+  // One button on both pages: it starts the server when nothing runs from this
+  // folder, and restarts it when the server is up.
+  draw_button(app, target, buttons.server,
+              app.server_running ? L"Restart GenZCert.exe" : L"Start GenZCert.exe", false,
+              app.server_hot, true);
+
   if (database_page) {
-    const HeaderButtons buttons = header_buttons(size, false);
     // One button, two states: `Connect` while closed, `Disconnect` while open.
     const bool enabled = app.connected || app.database_ready;
     draw_button(app, target, buttons.primary, app.connected ? L"Disconnect" : L"Connect",
@@ -1517,7 +1720,6 @@ void draw_header(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     return;
   }
 
-  const HeaderButtons buttons = header_buttons(size, true);
   draw_button(app, target, buttons.secondary, L"Reload", false, app.reload_hot,
               form_dirty(app));
   draw_button(app, target, buttons.primary, L"Save", true, app.save_hot, form_dirty(app));
@@ -2366,9 +2568,17 @@ void enable_light_title_bar(HWND window) {
     }
   }
 
+  // The server button lives in the header on both pages, so it is tested before
+  // either page's own controls.
+  const HeaderButtons header = header_buttons(size, app.page != Page::database);
+  if (inside(cursor, header.server)) {
+    toggle_server(app);
+    InvalidateRect(app.window, nullptr, FALSE);
+    return true;
+  }
+
   if (app.page == Page::database) {
-    const HeaderButtons buttons = header_buttons(size, false);
-    if (inside(cursor, buttons.primary)) {
+    if (inside(cursor, header.primary)) {
       // One button for both directions, so it cannot disagree with the state.
       toggle_database(app);
       InvalidateRect(app.window, nullptr, FALSE);
@@ -2461,13 +2671,12 @@ void enable_light_title_bar(HWND window) {
     return false;
   }
 
-  const HeaderButtons buttons = header_buttons(size, true);
-  if (inside(cursor, buttons.primary)) {
+  if (inside(cursor, header.primary)) {
     save_config(app);
     InvalidateRect(app.window, nullptr, FALSE);
     return true;
   }
-  if (inside(cursor, buttons.secondary)) {
+  if (inside(cursor, header.secondary)) {
     reload_config(app);
     InvalidateRect(app.window, nullptr, FALSE);
     return true;
@@ -2487,11 +2696,14 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       const UINT dpi = GetDpiForWindow(window);
       app->dpi = dpi == 0 ? 96 : dpi;
       SetTimer(window, kCaretTimer, 530, nullptr);
+      SetTimer(window, kServerTimer, 1000, nullptr);
+      app->server_running = server_running_now();
       enable_light_title_bar(window);
       return 0;
     }
     case WM_DESTROY:
       KillTimer(window, kCaretTimer);
+      KillTimer(window, kServerTimer);
       PostQuitMessage(0);
       return 0;
     case WM_SIZE:
@@ -2528,6 +2740,16 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       if (app != nullptr && wparam == kCaretTimer) {
         app->caret_on = !app->caret_on;
         if (app->focused != Field::count || app->db_field >= 0 || app->grid_row >= 0) {
+          InvalidateRect(window, nullptr, FALSE);
+        }
+      }
+      if (app != nullptr && wparam == kServerTimer) {
+        // The button is labelled from this flag, so only a change repaints. A
+        // server the operator closed from its own window therefore flips the
+        // button back to `Start` within a second.
+        const bool running = server_running_now();
+        if (running != app->server_running) {
+          app->server_running = running;
           InvalidateRect(window, nullptr, FALSE);
         }
       }
@@ -2689,8 +2911,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
               InvalidateRect(window, nullptr, FALSE);
               return 0;
             case VK_DELETE:
-              // Deleting forward from a text that only grows at the caret is the
-              // same as backspace when the caret is already at the end.
+              // Delete-forward is intentionally not implemented on these inputs:
+              // the key is swallowed so the default window handling cannot act on
+              // it, and the text only changes through typing and backspace.
               if (app->db_caret >= widen_utf8(db_field_text(*app, app->db_field)).size()) {
                 return 0;
               }
@@ -2794,12 +3017,16 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           case VK_UP:
             if (app->page == Page::database) {
               const int delta = wparam == VK_DOWN ? 1 : -1;
-              const int limit =
-                  static_cast<int>(replace::editor::certification_tables().size()) - 1;
-              app->grid_scroll =
-                  std::max(0.0F, app->grid_scroll + static_cast<float>(delta) *
-                                                       kGridRowHeight * 3.0F);
-              static_cast<void>(limit);
+              // The arrows move the grid vertically, clamped like the wheel
+              // path, so repeated presses cannot scroll past the last row.
+              const D2D1_SIZE_F size = client_size(*app);
+              const float total =
+                  static_cast<float>(app->table.rows.size()) * kGridRowHeight;
+              const float view =
+                  grid_area(size).bottom - grid_area(size).top - kGridHeaderHeight;
+              app->grid_vscroll =
+                  std::clamp(app->grid_vscroll + static_cast<float>(delta) * kGridRowHeight * 3.0F,
+                             0.0F, std::max(0.0F, total - view));
               InvalidateRect(window, nullptr, FALSE);
               return 0;
             }
@@ -2918,11 +3145,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         const bool save = inside(cursor, buttons.primary);
         const bool secondary =
             app->page == Page::configuration && inside(cursor, buttons.secondary);
+        const bool server = inside(cursor, buttons.server);
 
         if (field != app->hot_field || nav != app->hot_nav || table != app->hot_table ||
             save != app->save_hot || secondary != app->reload_hot ||
-            insert != app->insert_hot || maintenance != app->maint_hot ||
-            db_hot != app->hot_db_field) {
+            server != app->server_hot || insert != app->insert_hot ||
+            maintenance != app->maint_hot || db_hot != app->hot_db_field) {
           app->hot_field = field;
           app->hot_nav = nav;
           app->hot_table = table;
@@ -2930,6 +3158,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           app->save_hot = save;
           app->reload_hot = secondary;
           app->connect_hot = save;
+          app->server_hot = server;
           app->insert_hot = insert;
           app->maint_hot = maintenance;
           InvalidateRect(window, nullptr, FALSE);
@@ -2959,6 +3188,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         app->save_hot = false;
         app->reload_hot = false;
         app->connect_hot = false;
+        app->server_hot = false;
         app->insert_hot = false;
         app->maint_hot = -1;
         InvalidateRect(window, nullptr, FALSE);

@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cwctype>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -30,6 +31,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -77,9 +79,12 @@ constexpr float kTabHeight = 30.0F;
 constexpr float kMetricHeight = 118.0F;
 constexpr float kHeaderHeight = kTabHeight + kMetricHeight;
 constexpr float kLogHeight = 158.0F;
+/// One log row, and the width of the scroll bar in the strip to their right.
+constexpr float kLogRowHeight = 20.0F;
+constexpr float kLogScrollbarWidth = 6.0F;
 constexpr float kMinZoom = 0.35F;
 constexpr float kMaxZoom = 2.2F;
-/// The map opens at 90 % so node captions stay readable; the operator pans or
+/// The map opens at 80 % so node captions stay readable; the operator pans or
 /// zooms out with the wheel. `F` re-centres at the same scale.
 constexpr float kDefaultZoom = 0.8F;
 
@@ -231,6 +236,10 @@ struct App final {
   std::wstring log_search;
   int log_filter = 0;
   bool log_search_focused = false;
+  /// Vertical scroll offset of the log rows in logical pixels, measured from the
+  /// newest entry. Zero shows the newest line, which is the state the panel opens in.
+  float log_scroll = 0.0F;
+  bool log_drag = false;
 
   float zoom = 1.0F;
   D2D1_POINT_2F pan{0.0F, 0.0F};
@@ -745,11 +754,30 @@ void save_module_overrides(const App& app) {
   if (slash != std::wstring::npos) {
     CreateDirectoryW(path.substr(0, slash).c_str(), nullptr);
   }
-  std::ofstream file(path, std::ios::binary | std::ios::trunc);
-  if (!file) {
-    return;
+
+  // Same sequence as the configuration editor's `write_config_file`: complete the
+  // new document in a sibling `.tmp` file, then swap it in. The old file is only
+  // touched once the replacement exists in full.
+  const std::wstring temporary = path + L".tmp";
+  {
+    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+    if (!file) {
+      return;
+    }
+    file.write(document.data(), static_cast<std::streamsize>(document.size()));
+    if (!file) {
+      return;
+    }
   }
-  file.write(document.data(), static_cast<std::streamsize>(document.size()));
+
+  std::error_code code;
+  std::filesystem::rename(temporary, path, code);
+  if (code) {
+    // Windows refuses to rename onto an existing file, so the old one is removed
+    // first. The new document is already complete on disk at that point.
+    std::filesystem::remove(path, code);
+    std::filesystem::rename(temporary, path, code);
+  }
 }
 
 /// Asks for the executable this module should start and remembers the choice,
@@ -1875,6 +1903,64 @@ void draw_zoom_pill(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   return haystack.find(needle) != std::wstring::npos;
 }
 
+/// The band the log rows occupy: below the column header, above the panel edge.
+[[nodiscard]] D2D1_RECT_F log_rows_rect(D2D1_SIZE_F size) {
+  const float top = size.height - kLogHeight;
+  return D2D1::RectF(0.0F, top + 52.0F, size.width - 14.0F, size.height - 4.0F);
+}
+
+/// The scroll bar's track, in the strip the rows leave free on the right.
+[[nodiscard]] D2D1_RECT_F log_scrollbar_rect(D2D1_SIZE_F size) {
+  const D2D1_RECT_F rows = log_rows_rect(size);
+  return D2D1::RectF(size.width - kLogScrollbarWidth - 8.0F, rows.top,
+                     size.width - 8.0F, rows.bottom);
+}
+
+/// How many entries the current filter and search let through.
+[[nodiscard]] std::size_t log_visible_count(const App& app) {
+  std::size_t shown = 0;
+  for (const LogEntry& entry : app.log) {
+    if (log_visible(app, entry)) {
+      ++shown;
+    }
+  }
+  return shown;
+}
+
+/// Scroll distance available beyond the first screenful of rows. Zero when every
+/// visible entry already fits, which is what hides the bar.
+[[nodiscard]] float log_scroll_limit(const App& app, D2D1_SIZE_F size) {
+  const D2D1_RECT_F rows = log_rows_rect(size);
+  const float total = static_cast<float>(log_visible_count(app)) * kLogRowHeight;
+  return std::max(0.0F, total - (rows.bottom - rows.top));
+}
+
+/// Thumb height for the log bar: proportional, with a floor so a long log still
+/// shows something to grab.
+[[nodiscard]] float log_thumb_height(float view, float limit) {
+  if (limit <= 0.0F || view <= 0.0F) {
+    return view;
+  }
+  const float proportional = view * (view / (view + limit));
+  return std::clamp(proportional, 24.0F, view);
+}
+
+/// Scroll offset a press at `y` inside the track asks for, keeping the thumb's
+/// centre under the pointer.
+[[nodiscard]] float log_scroll_for_pointer(const D2D1_RECT_F& track, float y, float limit) {
+  const float view = track.bottom - track.top;
+  if (limit <= 0.0F || view <= 0.0F) {
+    return 0.0F;
+  }
+  const float thumb = log_thumb_height(view, limit);
+  const float travel = view - thumb;
+  if (travel <= 0.0F) {
+    return 0.0F;
+  }
+  const float relative = y - track.top - thumb * 0.5F;
+  return std::clamp(limit * relative / travel, 0.0F, limit);
+}
+
 void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   const float top = size.height - kLogHeight;
   app.solid->SetColor(rgb(0xFFFFFF));
@@ -1913,12 +1999,7 @@ void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     }
   }
 
-  std::size_t shown = 0;
-  for (const LogEntry& entry : app.log) {
-    if (log_visible(app, entry)) {
-      ++shown;
-    }
-  }
+  const std::size_t shown = log_visible_count(app);
   const std::wstring count = shown == app.log.size()
                                  ? std::to_wstring(app.log.size()) + L" entries"
                                  : std::to_wstring(shown) + L" of " +
@@ -1954,12 +2035,23 @@ void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
             D2D1::RectF(size.width - 240.0F, header_top, size.width - 14.0F, header_top + 20.0F),
             app.solid.Get());
 
-  float y = header_top + 24.0F;
+  // Rows scroll inside their band: the offset is how far the operator has moved
+  // away from the newest entry, and the bar below reports where that is.
+  const D2D1_RECT_F rows_area = log_rows_rect(size);
+  const float limit = log_scroll_limit(app, size);
+  app.log_scroll = std::clamp(app.log_scroll, 0.0F, limit);
+
+  target.PushAxisAlignedClip(rows_area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  float y = rows_area.top - app.log_scroll;
   for (const LogEntry& entry : app.log) {
     if (!log_visible(app, entry)) {
       continue;
     }
-    if (y + 20.0F > size.height - 4.0F) {
+    if (y + kLogRowHeight < rows_area.top) {
+      y += kLogRowHeight;
+      continue;
+    }
+    if (y > rows_area.bottom) {
       break;
     }
     app.solid->SetColor(entry.warning ? rgb(0xE08B3C) : rgb(0x2F7CF6));
@@ -1975,7 +2067,26 @@ void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     draw_text(target, stamp_text(entry.at), app.fmt_log_time.Get(),
               D2D1::RectF(size.width - 240.0F, y, size.width - 14.0F, y + 18.0F),
               app.solid.Get());
-    y += 20.0F;
+    y += kLogRowHeight;
+  }
+  target.PopAxisAlignedClip();
+
+  // The bar is drawn after the clip so its thumb is never clipped away with the
+  // rows, and only when there is something to scroll.
+  if (limit > 0.0F) {
+    const D2D1_RECT_F track = log_scrollbar_rect(size);
+    app.solid->SetColor(rgb(0xF2F3F5));
+    target.FillRoundedRectangle(D2D1::RoundedRect(track, 3.0F, 3.0F), app.solid.Get());
+    const float view = track.bottom - track.top;
+    const float thumb = log_thumb_height(view, limit);
+    const float travel = view - thumb;
+    const float position = limit > 0.0F ? app.log_scroll / limit : 0.0F;
+    const float thumb_top = track.top + travel * position;
+    app.solid->SetColor(rgb(0xC9CED4));
+    target.FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(track.left, thumb_top, track.right, thumb_top + thumb),
+                          3.0F, 3.0F),
+        app.solid.Get());
   }
 }
 
@@ -2342,6 +2453,19 @@ void toggle_hide_all(App& app) {
 
 /// Mouse press routing for the log panel's own controls.
 [[nodiscard]] bool log_panel_click(App& app, D2D1_POINT_2F cursor, D2D1_SIZE_F size) {
+  // The bar is tested first: its track sits beside the rows, and a press on it
+  // has to start a drag rather than fall through to the map below the panel.
+  const D2D1_RECT_F track = log_scrollbar_rect(size);
+  if (inside(cursor, track)) {
+    const float limit = log_scroll_limit(app, size);
+    app.log_scroll = log_scroll_for_pointer(track, cursor.y, limit);
+    app.log_drag = limit > 0.0F;
+    if (app.log_drag) {
+      SetCapture(app.window);
+    }
+    InvalidateRect(app.window, nullptr, FALSE);
+    return true;
+  }
   if (inside(cursor, log_search_rect(size))) {
     app.log_search_focused = true;
     SetFocus(app.window);
@@ -2570,6 +2694,14 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       if (app == nullptr) {
         break;
       }
+      if (app->log_drag) {
+        const D2D1_SIZE_F size = client_size(*app);
+        app->log_scroll = log_scroll_for_pointer(log_scrollbar_rect(size),
+                                                 mouse_point(*app, lparam).y,
+                                                 log_scroll_limit(*app, size));
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+      }
       if (app->dragging) {
         const D2D1_POINT_2F current = mouse_point(*app, lparam);
         const float dx = current.x - app->drag_origin.x;
@@ -2684,6 +2816,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         if (GetCapture() == window) {
           ReleaseCapture();
         }
+        if (app->log_drag) {
+          app->log_drag = false;
+          InvalidateRect(window, nullptr, FALSE);
+        }
         const bool was_dragging = app->dragging;
         app->dragging = false;
         if (was_dragging && !app->drag_moved) {
@@ -2716,8 +2852,22 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         const float scale = 96.0F / static_cast<float>(app->dpi == 0 ? 96 : app->dpi);
         const D2D1_POINT_2F cursor = D2D1::Point2F(static_cast<float>(point.x) * scale,
                                                    static_cast<float>(point.y) * scale);
-        const D2D1_POINT_2F world = world_point(*app, cursor);
         const int delta = GET_WHEEL_DELTA_WPARAM(wparam);
+        // The wheel belongs to the log panel while the pointer is over it, so a
+        // long log is readable without losing the map's zoom position.
+        const D2D1_SIZE_F size = client_size(*app);
+        if (cursor.y >= size.height - kLogHeight) {
+          const float limit = log_scroll_limit(*app, size);
+          if (limit > 0.0F) {
+            app->log_scroll =
+                std::clamp(app->log_scroll - static_cast<float>(delta) / 120.0F *
+                                               (kLogRowHeight * 3.0F),
+                           0.0F, limit);
+            InvalidateRect(window, nullptr, FALSE);
+          }
+          return 0;
+        }
+        const D2D1_POINT_2F world = world_point(*app, cursor);
         const float factor = delta > 0 ? 1.12F : 1.0F / 1.12F;
         app->zoom = std::clamp(app->zoom * factor, kMinZoom, kMaxZoom);
         app->pan = D2D1::Point2F(cursor.x - world.x * app->zoom,
