@@ -371,6 +371,50 @@ TEST_CASE("Recv rejects a massive payload that exceeds the 8 MiB cap") {
   CHECK(threw);
 }
 
+TEST_CASE("Recv rejects a 0x600D frame shorter than its mode") {
+  // D-34: a truncated mode header must raise the decoder's own exception, not
+  // the packet layer's range error.
+  SecurityManager receiver;
+  receiver.set_test_state(flags_of(false, false), 0, 0, 0, false, false);
+
+  const auto truncated = [&](const std::vector<std::uint8_t>& payload) {
+    const std::vector<std::uint8_t> frame = receiver.format_packet(0x600D, payload, false);
+    try {
+      receiver.recv(frame, 0, frame.size());
+    } catch (const SecurityException& error) {
+      return std::string(error.what()) == "SecurityManager::Recv->Truncated 0x600D packet.";
+    }
+    return false;
+  };
+
+  CHECK(truncated({}));                    // no mode byte at all
+  CHECK(truncated({1}));                   // mode 1 without its ushorts
+  CHECK(truncated({1, 0x02, 0x00, 0x0D})); // mode 1 one byte short
+}
+
+TEST_CASE("Recv rejects a 0x5000 frame shorter than its flags announce") {
+  // D-35: a handshake body that announces fields it does not carry must raise
+  // the decoder's own exception, not the packet layer's range error.
+  SecurityManager receiver;
+  receiver.set_test_state(flags_of(false, false), 0, 0, 0, false, false);
+
+  const auto truncated = [&](const std::vector<std::uint8_t>& payload) {
+    const std::vector<std::uint8_t> frame = receiver.format_packet(0x5000, payload, false);
+    try {
+      receiver.recv(frame, 0, frame.size());
+    } catch (const SecurityException& error) {
+      return std::string(error.what()) ==
+             "SecurityManager::Handshake->Truncated handshake packet.";
+    }
+    return false;
+  };
+
+  CHECK(truncated({}));   // no flag byte at all
+  CHECK(truncated({0x02}));  // blowfish announced, no key behind it
+  CHECK(truncated({0x04}));  // security bytes announced, no seed pair behind it
+  CHECK(truncated({0x08}));  // handshake announced, no key material behind it
+}
+
 TEST_CASE("Server role queues 0x5000 flag 0x01 and waits for 0x9000") {
   FixedRandomSource source(0x5A);
   SecurityManager manager(source);

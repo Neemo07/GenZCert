@@ -68,6 +68,14 @@ void copy_bytes(std::span<const std::uint8_t> source, std::span<std::uint8_t> de
   return {low_low, low_high, high_low, high_high, low_low, low_high, high_low, high_high};
 }
 
+/// A handshake body must hold every field its flags announce. Rejected here so
+/// a short frame cannot surface as the packet layer's range error (D-35).
+void require_handshake_length(const Packet& packet, std::size_t minimum) {
+  if (packet.bytes().size() < minimum) {
+    throw SecurityException("SecurityManager::Handshake->Truncated handshake packet.");
+  }
+}
+
 }  // namespace
 
 SecurityFlags SecurityFlags::from_byte(std::uint8_t value) noexcept {
@@ -371,6 +379,7 @@ void SecurityManager::handshake(std::uint16_t packet_id, Packet& packet_data,
           "SecurityManager::Handshake->Received an illogical handshake packet (programmer error).");
     }
 
+    require_handshake_length(packet_data, 12);  // uint + ulong
     value_b_ = packet_data.read_uint();
     client_key_ = packet_data.read_ulong();
 
@@ -441,8 +450,16 @@ void SecurityManager::handshake(std::uint16_t packet_id, Packet& packet_data,
         "SecurityManager::Handshake->Received an illogical handshake packet (programmer error).");
   }
 
+  require_handshake_length(packet_data, 1);
   const std::uint8_t flag = packet_data.read_byte();
   const SecurityFlags flags = SecurityFlags::from_byte(flag);
+
+  // Flag byte plus the Blowfish key, the seed pair, and the group material.
+  const std::size_t announced =
+      std::size_t{1} + (flags.blowfish == 1 ? std::size_t{8} : std::size_t{0}) +
+      (flags.security_bytes == 1 ? std::size_t{8} : std::size_t{0}) +
+      (flags.handshake == 1 ? std::size_t{20} : std::size_t{0});
+  require_handshake_length(packet_data, announced);
 
   if (security_flag_ == 0) {
     security_flag_ = flag;
@@ -899,10 +916,20 @@ void SecurityManager::recv(const TransferBuffer& raw_buffer) {
     }
 
     if (packet_opcode == 0x600D) {
+      // The mode byte, and for mode 1 the two ushorts behind it, must fit in
+      // the declared body. Without this guard the reads below would surface as
+      // the packet layer's range error instead of the decoder's own exception
+      // (D-34). The connection is dropped either way.
+      if (packet_size < 1) {
+        throw SecurityException("SecurityManager::Recv->Truncated 0x600D packet.");
+      }
       Packet packet(packet_opcode, packet_encrypted, false, bytes, 6, packet_size);
       packet.lock();
       const std::uint8_t mode = packet.read_byte();
       if (mode == 1) {
+        if (packet_size < 5) {
+          throw SecurityException("SecurityManager::Recv->Truncated 0x600D packet.");
+        }
         massive_count_ = packet.read_ushort();
         const std::uint16_t contained_opcode = packet.read_ushort();
         massive_packet_ = Packet(contained_opcode, packet_encrypted, true);
