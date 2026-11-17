@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 namespace replace::common {
 namespace {
@@ -92,15 +93,41 @@ void write_console(const std::string& line) {
   std::cout.flush();
 }
 
+// The file sink keeps one open stream per logger name and date: open, append and
+// close for every Warn-or-higher line dominated the cost of logging on a busy
+// server. `g_mutex`, which `Logger::write` already holds around this call, is
+// what makes one shared stream safe for the per-connection, billing and GUI
+// threads, and is also why the cache needs no mutex of its own.
+struct FileSink {
+  std::filesystem::path directory;
+  std::string date;
+  std::ofstream stream;
+};
+
+std::map<std::string, FileSink, std::less<>> g_file_sinks;
+
 void write_file(const std::string& stem, const std::string& date, const std::string& line) {
-  std::error_code error;
-  std::filesystem::create_directories(g_options.directory, error);
-  const auto path = g_options.directory / (stem + "_" + date + ".log");
-  std::ofstream stream(path, std::ios::binary | std::ios::app);
-  if (!stream) {
-    return;  // Logging must never take the server down.
+  FileSink& sink = g_file_sinks[stem];
+  if (!sink.stream.is_open() || sink.date != date || sink.directory != g_options.directory) {
+    std::error_code error;
+    std::filesystem::create_directories(g_options.directory, error);
+    const auto path = g_options.directory / (stem + "_" + date + ".log");
+    // Closing a stream that is already closed, or that failed to open, is a no-op;
+    // this is also where a date rollover and a changed directory release the old
+    // handle before the new file is opened.
+    sink.stream.close();
+    sink.stream.clear();
+    sink.stream.open(path, std::ios::binary | std::ios::app);
+    sink.directory = g_options.directory;
+    sink.date = date;
+    if (!sink.stream) {
+      return;  // Logging must never take the server down.
+    }
   }
-  stream.write(line.data(), static_cast<std::streamsize>(line.size()));
+  sink.stream.write(line.data(), static_cast<std::streamsize>(line.size()));
+  // Flushed per line, so a crash still keeps every line already logged, exactly
+  // as the open-append-close cycle did.
+  sink.stream.flush();
 }
 
 }  // namespace

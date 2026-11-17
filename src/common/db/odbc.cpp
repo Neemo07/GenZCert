@@ -59,10 +59,6 @@ Logger& db_logger() { return Logger::get("OdbcConnection"); }
   return text;
 }
 
-[[noreturn]] void throw_connection_error(void* handle, std::string_view action) {
-  throw OdbcError(std::string(action), read_diagnostics(handle, SQL_HANDLE_DBC));
-}
-
 [[noreturn]] void throw_statement_error(void* handle, std::string_view action) {
   throw OdbcError(std::string(action), read_diagnostics(handle, SQL_HANDLE_STMT));
 }
@@ -256,6 +252,10 @@ void OdbcStatement::fetch_row() {
         break;
       }
 
+      // Chunked-read contract: SQL_SUCCESS_WITH_INFO means the buffer filled and
+      // more data remains, with `indicator` giving the bytes still unread
+      // (SQL_NO_TOTAL when the driver will not say), so the value is accumulated
+      // chunk by chunk until a plain SQL_SUCCESS ends the column.
       const std::size_t available = static_cast<std::size_t>(sizeof(buffer) - 1);
       std::size_t produced = 0;
       if (indicator == SQL_NO_TOTAL) {
@@ -405,7 +405,12 @@ void OdbcConnection::open(std::string_view odbc_connection_string) {
                         static_cast<SQLSMALLINT>(sizeof(output)), &output_length,
                         SQL_DRIVER_NOPROMPT);
   if (is_failure(result)) {
-    throw_connection_error(connection_, "SQLDriverConnect failed");
+    // Read the diagnostics before the handles go: `release` frees the connection
+    // handle the driver reported on, and a failed open must leave nothing behind
+    // for a caller that never retries this connection.
+    const std::string diagnostics = read_diagnostics(connection_, SQL_HANDLE_DBC);
+    release();
+    throw OdbcError("SQLDriverConnect failed", diagnostics);
   }
   db_logger().info("database connection established");
 }
