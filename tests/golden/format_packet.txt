@@ -1,0 +1,14 @@
+# Source: SecurityManager.FormatPacket executed by the generator.
+# Security managers are built with explicit private state (no System.Random).
+format_packet.opcode	0D60
+format_packet.payload	42678CB1D6FB20456A8FB4D9FE23486D92B7DC01
+format_packet.plain	14000D60000042678CB1D6FB20456A8FB4D9FE23486D92B7DC01
+format_packet.security_bytes.seed_count	A5000000
+format_packet.security_bytes.crc_seed	5A000000
+format_packet.security_bytes	14000D6075C842678CB1D6FB20456A8FB4D9FE23486D92B7DC01
+format_packet.blowfish.key	78695A4B3C2D1E0F
+format_packet.blowfish	1480DA10977B39B8F72AB065047A9B8E9A338CF70EC47FE95AA8
+format_packet.encrypted_security_bytes.key	8877665544332211
+format_packet.encrypted_security_bytes.seed_count	A5000000
+format_packet.encrypted_security_bytes.crc_seed	5A000000
+format_packet.encrypted_security_bytes	148080684E81541A650356800EAC0FAA02D407770FF261133B34

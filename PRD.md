@@ -1,0 +1,553 @@
+# PRD — GenZCert (C++20 port of Replace.Certification)
+
+Status: Draft for approval
+Lifecycle class: **Production** (server used by game servers/clients; strict gates)
+Owner: repository owner
+Reference implementation: C# tree that lived at the repository root, commit state
+of 2026-11-16. Removed from the working tree after the Phase 7 release gate; the
+recorded golden fixtures under `tests/golden/` remain the parity oracle.
+Target tree: this repository, CMake project `GenZCert`
+
+---
+
+## 1. Problem and goal
+
+The repository contains a C#/.NET Framework 4.5 implementation of a Silkroad Online
+certification server (`Replace.Certification`) and its shared library
+(`Replace.Common`). The goal is a behavior-compatible C++20 implementation that
+builds with CMake/MSVC, uses only the standard library and the Windows SDK, and
+can replace the C# binaries in the same deployment topology:
+
+- Game server modules connect to the certification TCP server.
+- The certification server authenticates/certifies modules, serves the
+  configuration graph, tracks server body/cord state, and accepts forwarded
+  shard updates.
+- A small plain-HTTP billing endpoint serves server state and silk/mileage data
+  from the account database.
+
+"Compatible" means byte-compatible protocol behavior and the same operational
+contract (config file, database schema, endpoints), not source-level similarity.
+
+## 2. Users and operational context
+
+| User | Need |
+| --- | --- |
+| Server operator | Same configuration field names (now JSON), same DB schema, same ports, predictable logs. |
+| Game server modules (GlobalManager, MachineManager, ShardManager, etc.) | Unchanged handshake, certification payload, update and forward semantics. |
+| Billing consumer (game server HTTP client) | Unchanged `billing_serverstate.asp` and `billing_silkdatacall.asp` responses. |
+| Maintainer | Testable C++ code with a documented parity matrix and deviation list. |
+
+Deployment target: Windows x64, SQL Server reachable over the network, plain TCP
+and plain HTTP on a trusted LAN (same trust model as the original).
+
+## 3. Scope
+
+### 3.1 In scope
+
+1. `Replace.Common` security stack: Blowfish, packet buffer, security table,
+   count byte, CRC byte, handshake state machine, packet framing, massive packets.
+2. Certification models and their packed wire layout.
+3. SQL Server loading of the certification graph via ODBC, including runtime
+   relations and the certification-body ordering hotfix.
+4. Shard name and max-user updates.
+5. Asynchronous-style TCP server lifecycle: accept, receive, queue, tick, send,
+   disconnect, error.
+6. Certification protocol handlers: opcodes `0x2001`, `0x6003`, `0x2005`,
+   `0x6005`, `0x6008`, embedded `0x6310`, ignored `0x5000`/`0x9000`, unknown-opcode
+   dump.
+7. Billing manager: account DB silk query, whitelist filtering, MD5 checksum,
+   `billing_serverstate.asp`, `billing_silkdatacall.asp`.
+8. JSON configuration loading, logging, window lifecycle (close the window to exit).
+9. Tests proving parity with the C# implementation where deterministic.
+10. A certification cluster dashboard built into `GenZCert.exe` (MSVC only) that
+    renders the same certifier tree the loader builds (FR-10, D-17).
+
+### 3.2 Out of scope
+
+- Changing the database schema or connection string syntax consumed by operators.
+- TLS, authentication, or authorization beyond the original whitelist.
+- Multi-process deployment, service installation, containerization.
+- Fixing protocol design flaws, dead code, or unused features.
+- A graphical UI inside `GenZCert.exe`, a metrics endpoint, or hot reload. The
+  dashboard in FR-10 draws the graph the server already loaded and never queries
+  the certification database itself.
+- Porting the unused C# types listed in §7.
+
+## 4. Functional requirements
+
+### FR-1 Configuration
+
+- Read `Config/Certification.json` relative to the process working directory.
+- Required root object containing:
+  - `CertificationConnectionString` (string, required)
+  - `Billing` (object, required) with members `IP` (string, required) and `Port`
+    (unsigned 16-bit integer literal, required), plus:
+    - `ConnectionString` (string, required)
+    - `WhitelistHosts` → array of strings
+    - `WhitelistIPs` → array of strings
+- Optional extension `OdbcDriver` (string) may appear under the root or under
+  `Billing`; it overrides ODBC driver selection for that connection only.
+- Accept a UTF-8 BOM, whitespace, and the standard JSON escapes. Reject comments,
+  trailing commas, duplicate member names, wrong value types, lone surrogates,
+  nesting beyond 32 levels, documents over 1 MiB, and trailing content, with a
+  clear byte offset and non-zero exit.
+- String values are trimmed of surrounding ASCII whitespace before validation.
+  Unknown members are ignored, matching `XmlSerializer`'s unknown-element policy.
+- The build installs the sample `config/Certification.json` as
+  `Config/Certification.json` next to the executable when that file is absent; an
+  operator-edited copy is never overwritten.
+- Original `.NET` connection strings are accepted unchanged. Mapping to ODBC:
+  `Data Source`→`SERVER`, `Initial Catalog`→`DATABASE`, `User ID`→`UID`,
+  `Password`→`PWD`, `Integrated Security`/`Trusted_Connection`→
+  `Trusted_Connection=Yes`; unknown keys are rejected with a warning and not
+  forwarded. `Encrypt=no` is added unless the config specifies encryption, to
+  match SqlClient's default behavior against legacy servers.
+- Keyword matching is case-insensitive and ignores spaces and underscores, as
+  `SqlConnectionStringBuilder` does; a repeated key keeps its first position and
+  takes its last value. A `Driver` key is accepted as an inline driver override
+  and is emitted as a braced `DRIVER={...}` clause. Warnings name only the
+  rejected key, never its value.
+- Every string member may be stored as a DPAPI blob: the value is the prefix
+  `dpapi:` followed by base64 of the ciphertext produced by `CryptProtectData`
+  for the current user and machine. This covers `CertificationConnectionString`,
+  `Billing.IP`, `Billing.ConnectionString`, and each `WhitelistHosts` or
+  `WhitelistIPs` entry. The loader reveals such a value before validation and
+  mapping; a plaintext value is still accepted unchanged (D-24). `Billing.Port`
+  stays a JSON number because the schema types it as an integer; a port alone
+  names no host. Driver names are not secret and stay readable. A blob written on
+  another machine or by another user fails to reveal and is reported like any
+  other invalid value, without printing it.
+
+### FR-2 Logging
+
+- Levels: Trace, Debug, Info, Warn, Error, Fatal.
+- Console line: `HH:mm:ss` + three spaces + logger left-aligned/truncated to 16
+  + two spaces + level left-aligned to 5 + three spaces + message, then the
+  exception message if present. The console sink is off in `GenZCert.exe` because
+  the process is a GUI application with no console; the format still applies to the
+  log panel, which shows `<logger>: <message>` (FR-10).
+- File log for Warn and above, one file per logger per day:
+  `logs/<logger>_<yyyy-MM-dd>.log`, tab-separated `time`, `level`, `message`
+  (exception details appended on a new line). Append, do not truncate.
+- Thread-safe. Never log credentials, the billing key, or full connection
+  strings. Logging failure must not crash the server.
+- Credential redaction is applied once, before every sink (console, file, window
+  log panel): the values of `Password`, `PWD`, `User ID`, `UID`, `User`,
+  `Data Source`, `Server`, `Initial Catalog`, `Database` and `DSN` are replaced by
+  `***`, as is every `dpapi:` blob, so no sink can bypass it (D-24).
+- An optional `LogSink` receives every line outside the logging lock, which is how
+  the window mirrors the server log (D-17).
+
+### FR-3 Database access
+
+- ODBC only, ANSI (`SQLDriverConnectA`), one connection for certification data
+  and one for billing data.
+- Driver selection: configured driver, else `ODBC Driver 18 for SQL Server`,
+  `ODBC Driver 17 for SQL Server`, `ODBC Driver 11 for SQL Server`, `SQL Server`.
+- Startup fails with a clear error if the certification database cannot be opened
+  or a required query fails. The original logged and crashed later; a clean
+  non-zero exit is the approved deviation (§8, D-6).
+- Query results map by column position. SQL `NULL` leaves the field at its default
+  (matching `Helper.Load`'s `DBNull` skip). Strings keep their bytes; no
+  Unicode normalization.
+- Shard updates use bound parameters (`SQL_VARCHAR`, `SQL_SSMALLINT`), not string
+  interpolation.
+- The editor's database page opens its own connection from the form's values and
+  browses the nine tables without loading them, so it works on a database whose
+  tables the server would refuse. It edits one cell at a time (D-24), appends rows
+  by naming only the columns the operator filled in, and changes the agent count and
+  a shard's limits or name through the schema's own stored procedures rather than by
+  rewriting rows (D-27). The browser sits in the middle of the page and the shard
+  maintenance sub-section is anchored below it, under its own divider and caption;
+  both the table list and the grid have a drawn vertical scroll bar that the wheel,
+  a click on the track, and a thumb drag move. The Shard ID box, shared by both shard
+  actions, starts at `64` (D-29).
+
+### FR-4 Certification graph
+
+Load, in this order, using the exact SELECT column order of the original:
+
+| Table | Columns (C# contract) | Columns (deployed `SRO_CERTIFICATION`) |
+| --- | --- | --- |
+| `Module` | `ID, Name` | `nID, szName` |
+| `Content` | `ID, Name` | `nID, szName` |
+| `Division` | `ID, Name, DBConfig` | `nID, szName, szDBConfig` |
+| `Farm` | `ID, DivisionID, Name, DBConfig` | `nID, nDivisionID, szName, szDBConfig` |
+| `FarmContent` | `FarmID, ContentID` | `nFarmID, nContentID` |
+| `Shard` | `ID, FarmID, ContentID, Name, DBConfig, LogDBConfig, MaxUser, ShardManagerID` | `nID, nFarmID, nContentID, szName, szDBConfig, szLogDBConfig, nMaxUser` |
+| `ServerMachine` | `ID, DivisionID, Name, PublicIP, PrivateIP` | `nID, nDivisionID, szName, szPublicIP, szPrivateIP` |
+| `ServerBody` | `ID, DivisionID, FarmID, ShardID, MachineID, ModuleID, ModuleType, CertifierID, BindPort` | `nID, nDivisionID, nFarmID, nShardID, nMachineID, nModuleID, nModuleType, nCertifierID, nListenerPort, Service` |
+| `ServerCord` | `ID, ChildID, ParentID, BindType` | `nID, nOutletID, nInletID, nBindType` |
+
+The right-hand column is what the loader runs, because the database the owner deploys
+spells every identifier `n…`/`sz…` (D-25). Column *order* and meaning are unchanged, so
+the position readers in `certification_loader.cpp` are the original ones. `Shard` has
+no `ShardManagerID` column there, so that field keeps its default. `nListenerPort` is
+the port the body listens on, which is `BindPort` in the C# model, and `Service` marks
+the bodies that are in service. `nOutletID` is the child end of a cord and `nInletID`
+the parent, matching the direction the maintenance procedures use.
+
+After loading:
+
+1. For every `ServerBody` whose `ModuleID` belongs to module `GlobalManager`, set
+   the matching division's `GlobalManagerID` to that body's `ID`.
+2. For every `ServerBody` whose `ModuleID` belongs to module `MachineManager`, set
+   the matching machine's `MachineManagerID` to that body's `ID`.
+3. Resolve the module named `Certification`, its single body, its machine, and its
+   cords (`ServerCord.ParentID == body.ID`).
+4. Move the certification body to the end of the server-body list, preserving the
+   original hotfix intent.
+5. Set the certification body state to `Blue` (5).
+6. Empty tables log Fatal but do not abort loading; a failed single-row lookup
+   aborts startup with a clear error.
+
+### FR-5 Models and wire layout
+
+Packed, little-endian, fixed-size records. Sizes are `Marshal.SizeOf` equivalents:
+
+| Model | Size | Fields (wire order) |
+| --- | --- | --- |
+| `Module` | 65 | id u8; name char[64] |
+| `Content` | 65 | id u8; name char[64] |
+| `Division` | 291 | id u8; name char[32]; dbConfig char[256]; globalManagerID u16 |
+| `Farm` | 290 | id u8; divisionID u8; name char[32]; dbConfig char[256] |
+| `FarmContent` | 6 | farmID u8; contentID u8; unk u8[4] |
+| `Shard` | 559 | id u16; farmID u8; contentID u8; name char[32]; dbConfig char[256]; logDBConfig char[256]; maxUser u16; shardManagerID u16; unk u8[7] |
+| `ServerMachine` | 71 | id u32; divisionID u8; name char[32]; publicIP char[16]; privateIP char[16]; machineManagerID u16 |
+| `ServerBody` | 40 | id u16; divisionID u8; farmID u8; shardID u16; machineID u32; moduleID u8; moduleType u8; certifierID u16; bindPort u16; state u32; unk u8[20] |
+| `ServerCord` | 17 | id u32; childID u16; parentID u16; bindType u8; state u32; unk u32 |
+
+- Fixed strings serialize at most `N-1` bytes followed by zero padding (the .NET
+  `ByValTStr` behavior). Model accessors keep the full database string.
+- List serialization: `0x00`, then per entry `0x01` + record, then `0x02`.
+- Acknowledge payload: the nine lists in load order (server bodies with the
+  certification body last), then one `0x00` byte (the commented-out security
+  description flag).
+
+### FR-6 Security and framing
+
+- Blowfish: standard P-array/S-boxes, `Initialize`, `Encode`, `Decode`,
+  `GetOutputLength`, little-endian block handling, zero padding on encode.
+- Security table: generated at startup from the 1024-byte base table exactly as
+  the C# code does (65536 entries).
+- Security flags byte: bit0 none, bit1 blowfish, bit2 security bytes, bit3
+  handshake, bit4 handshake response, bits5–7 reserved.
+- Count byte: seed setup and rolling update identical to C#.
+- CRC byte: table-driven, seed shifted left 8, sum of the four checksum bytes.
+- Framing: `u16 size`, `u16 opcode`, `u8 count`, `u8 crc`, payload. Encrypted
+  packets set bit 15 in the size field. Blowfish encrypts bytes from offset 2
+  onward. Security bytes are stamped only in server-security mode.
+- Massive packets: data parts `0x600D` with flag `0`, payload chunks of at most
+  4089 bytes, preceded by a `0x600D` header with flag `1`, part count u16, and the
+  original opcode.
+- Handshake state machine: implement both original roles and all flag
+  combinations. **Operational fact:** the certification server constructs its
+  `SecurityManager` with `GenerateSecurity(false,false,false)`, which sets
+  `client_security = true`, queues `0x5000` with flag `0x01`, and expects the peer
+  to answer `0x9000`. Preserve this inverted role.
+- Packets must not be sent before the handshake is accepted (except pending
+  `0x5000`/`0x9000`). Non-handshake input before acceptance is a fatal connection
+  error.
+- Packet payload of 0x8000 bytes or more is rejected.
+- Randomness: an injectable random source for tests; the default uses the OS
+  CSPRNG (`BCryptGenRandom`, fallback `std::random_device`). This is a security
+  improvement over `System.Random` with no protocol impact (§8, D-8).
+
+### FR-7 TCP server
+
+- Bind IPv4 to `CertificationMachine.PrivateIP` and
+  `CertificationBody.BindPort`; listen backlog 5.
+- Per accepted connection: create application context, run `OnConnect`, start
+  receive and send pumping, register for tick.
+- Receive: blocking reads on a dedicated thread; each read is queued and handed to
+  the application on the tick thread, which passes it to `SecurityManager::Recv`
+  and dispatches the ready packets (§8, D-14).
+- Send: application/tick queues buffers; a dedicated writer thread preserves FIFO
+  order and handles partial sends.
+- Tick: main loop ticks every 1 ms; each registered connection runs `OnReceive`
+  for queued input, then `OnTick`, which drains `TransferOutgoing` and queues the
+  bytes.
+- Disconnect/error: stop pumping, notify the application once, remove from the
+  tick list, close the socket exactly once.
+- Startup failure (bind) is fatal with a clear message. A non-IPv4 `PrivateIP` is a
+  configuration error, not a DNS lookup (§8, D-6).
+- Shutdown: closing the window stops the tick loop, stops accepting, closes
+  connections, stops the billing server, logs, exits 0. Certification body state is
+  set to `Exit` (7) in memory; the original does not persist it and neither will the
+  port.
+
+### FR-8 Certification protocol
+
+Application-level opcodes (payload after the 6-byte header):
+
+| Opcode | Direction | Behavior |
+| --- | --- | --- |
+| `0x5000`, `0x9000` | both | Handled by the security layer; application ignores them. |
+| `0x2001` | in | Read ascii module name, u8 flag. Only `GlobalManager` is accepted. Reply `0x2001`: ascii certification module name, same flag. Any other name throws and closes the connection. |
+| `0x6003` | in | Read ascii requested module name, ascii IP. Find module by name, then a cord under the certification body whose child body matches the module, whose certifier is the certification body, and whose machine IP for the cord bind type equals the requested IP. Reply `0xA003` massive: u8 `1` + acknowledge lists on success; u8 `2` on failure. |
+| `0x2005` | in | Read u8 flags (`Body=1`, `Cord=2`). Body: read u8, then entries (`u8` flag, stop at `2`) of `u16 bodyID`, `u32 state`; update body state and log. Cord: read u8, then entries of `u32 cordID`, `u32 state`; **log only, do not store** (preserve original bug). |
+| `0x6005` | in | Read u8 flags. Reply one `0x2005` massive packet per requested section, echoing the u8 unknown byte and entry flags, replacing body/cord IDs with current states. |
+| `0x6008` | in | Read `u32 forwardID`, `u16 destinationBodyID`, `u16 forwardedOpcode`. Reply `0xA008` with the request's encrypted/massive flags. Destination == certification body: u8 `1`, u32 forwardID, then embedded opcode handling. Otherwise u8 `2`, u32 forwardID, u16 `0`. |
+| `0x6310` (embedded) | in | `u16 0xA310`, `i16 shardID`, `u8 updateType`. Type `0`: ascii name + DB update. Type `1`: i16 maxUser + DB update. Then u8 result (`1`/`2`), i16 shardID, u8 type, and the echoed name or maxUser. |
+| `0x631C` (embedded) | in | No reply (original returns before sending; "lost the sample"). Log at debug. |
+| unknown embedded | in | Warn with hex opcode; still send the outer ack. |
+| unknown top-level | in | Print `[guid][opcode][bytes][Encrypted][Massive]`, newline, hex dump, newline. No reply. |
+
+Shard update validation:
+
+- Name: shard must exist; reject empty/whitespace-only names and names longer than
+  32 bytes; update DB first, then memory.
+- Max user: shard must exist; reject values `<= 0`; update DB first, then memory.
+
+### FR-9 Billing HTTP
+
+- Bind a plain HTTP/1.1 server to `Billing.IP:Billing.Port`.
+- Requests handled serially (original listener used one worker thread).
+- Whitelist: resolve every `WhitelistHosts` entry to all addresses, add parsed
+  `WhitelistIPs`, compare the client address. Empty whitelist denies everyone.
+  An entry that cannot be resolved or parsed is logged and skipped; it never takes
+  the listener down (D-7 robustness).
+  Denied requests get HTTP 403 with body `<HTML><BODY>Access denied</BODY></HTML>`.
+- Unknown path: HTTP 500 with body `<HTML><BODY>Unhandled Request</BODY></HTML>`.
+- `GET /billing_serverstate.asp` → body `1`.
+- `GET /billing_silkdatacall.asp?JID=<int>`:
+  - Parse `JID` with .NET `int.TryParse` semantics (trim, optional sign, range).
+    Repeated `JID` keys join with `,`, as `NameValueCollection` did, so they are
+    rejected by `TryParse`.
+  - Invalid: body `-2`, Warn log.
+  - Valid: call `_GetSilkDataForGameServer` through the original batch query
+    (`DECLARE ...; EXEC @ReturnValue = ...; SELECT @ReturnValue, @SilkOwn,
+    @SilkGift, @Mileage`), require return value `0`.
+  - Response: `1:<SilkOwn>,<SilkGift>,<Mileage>,<md5>` where md5 is lowercase hex of
+    ASCII `<JID>.<SilkOwn>.<SilkGift>.<Mileage>.<KEY>` with the original key.
+- Status line `200 OK`; `Content-Length` set; connection closed after the response.
+- Handler exceptions other than access denied log Error and return 500; the server
+  keeps running (§8, D-7).
+
+### FR-10 Cluster dashboard
+
+- Built into `GenZCert.exe` as its window: the process is a single Win32 GUI
+  application (`WIN32` subsystem, MSVC only), and the server's tick loop runs on
+  its own thread while the main thread pumps window messages (D-17).
+- The map is built from the graph the server already loaded, so it cannot disagree
+  with what the protocol handlers serve and no second database connection is
+  opened. `_ServerCord` defines start order only and is never drawn. The tree edge
+  is `ServerBody.certifier_id`; a row whose certifier is missing or hidden becomes
+  a root at depth 0, and a cycle is drawn at depth 0 rather than dropped.
+- One node per `ServerBody` row, drawn as a monitor glyph labelled
+  `<body id>-<module name>` and joined to its certifier by a dotted right-angle
+  link. Rows with no body or module id, an unknown module, or a hidden module are
+  skipped. A body whose `Service` column is 0 is not drawn, so the map shows the
+  agents the database reports as serving rather than every spare row the schema
+  preallocates (D-25). Modules `SR_Client`, `ServiceManager`, `JmxMsgSvr`,
+  `JmxMessenger`, and `SMC` are hidden by default, compared case-insensitively.
+  Siblings are ordered by module name then body id.
+- The window is a light-theme layout: a five-entry tab strip (`Application`,
+  `Server`, `Setting`, `CERTIFICATION / CLUSTER CONTROL`, `Reload`), a sampling strip
+  with the body and cord counters plus a one-sample-per-second trace on a fixed 120
+  ceiling, the dotted map, a zoom pill, and a log panel at the bottom that mirrors
+  every log line the process writes. All five strip entries are flat text tabs in
+  one style: the active one is filled with a light grey and its text in the accent
+  blue, a hovered one takes a lighter tint, and none carries an icon or an accent
+  cap (D-26). `Setting` is an action, not a page: it opens
+  `GenZCertConfigEditor.exe` from this binary's folder and brings the running editor
+  forward instead of starting a second copy, so pressing it twice never leaves two
+  editors to edit the same file (D-26). `Reload` is likewise an action: it re-reads
+  `Config/Certification.json` and the nine certification tables over a new
+  connection and republishes the graph, and `F5` is its shortcut (D-28).
+- The window is per-monitor DPI aware, and its strips, glyphs, and hit targets are
+  laid out in logical units scaled by the monitor's DPI, so the map stays crisp and
+  clickable on a scaled display (D-26).
+- The map opens at a fixed 80 % scale, and the operator zooms with the wheel or
+  the pill, pans by dragging or with the arrow keys, and re-centres with `F` or the
+  pill centre.
+- A module's screen is lit only while this window has its process running; the lit
+  screen is the lighter state and a stopped module stays dark, as in the reference
+  map. The exception is the certification body itself: its monitor is lit from the
+  first frame, because this process is that module (D-20). Clicking a node selects it and opens
+  a card with the machine, module, shard and division, plus `Browse`, `Start`,
+  `Stop`, and `Hide` actions. `Browse` opens the system file picker for the
+  executable this module starts, remembers the choice per module name, and writes
+  it to `Config/Modules.json` beside the binary, so every instance of that module
+  uses it and the choice survives a restart (D-18). A malformed file is reported in
+  the log and re-read on the next Start, so fixing it needs no restart. `Start`
+  launches the browsed executable when one was chosen, otherwise `<module>.exe`
+  from this binary's folder, reports a warning when neither exists instead of
+  inventing a process, and runs the child with the executable's own folder as its
+  working directory; `Stop` only ends a process this window started; `Hide` hides
+  that module's own windows and never the map node, so the tree stays complete. A
+  `Start all` pill launches every node whose executable exists, in ascending
+  body-id order (the number the map shows before the module name) and one module
+  every three seconds through a one-shot timer so the window stays responsive, then
+  arranges the launched windows in a grid on the work area and reports how many
+  started and how many were skipped (D-21). A `Stop all` pill ends every process
+  this window started and cancels any pending `Start all` chain. A
+  `Hide all` pill hides every running module's windows, and a second click restores
+  exactly the windows it hid, matching the reference window; the map keeps every
+  node and link throughout, so hiding never changes the tree. A pill the pointer
+  hovers but cannot use stays in its disabled colours; a usable one lifts to a light
+  accent tint so the row answers the pointer (D-22).
+- The `Application` tab states the version, process id, uptime, executable, config
+  file and endpoints; the `Server` tab lists every certification body as a table.
+- The log panel has a clickable search field and a type filter that cycles
+  `All types` / `Notifications` / `Warnings`, and its header shows how many of the
+  captured entries the filter shows.
+- The log panel receives the server's own log through the `LogSink` hook, so
+  startup failures appear in the window instead of a console that no longer
+  exists. Console and file sinks are unaffected by the window.
+- F5 asks the tick thread to republish the graph, then re-reads the topology at
+  once and records the refresh in the log, so a manual refresh is visible even when
+  the graph has not changed.
+- A failed startup never blanks the window: the built-in demo topology is drawn and
+  the log panel carries the driver diagnostic. The certification connection's login
+  timeout is capped at 5 seconds.
+- Closing the window is the only shutdown path: it stops the tick loop, sets the
+  certification body state to `exit`, then stops the certification and billing
+  listeners, and returns 0.
+
+## 5. Non-functional requirements
+
+- **Fidelity:** byte-identical output for the fixtures in §9; identical list order
+  and response ordering.
+- **Performance:** no busy waiting; 1 ms tick; one reader and one writer thread per
+  connection; no unbounded queue growth (drop the connection if a send or receive
+  backlog exceeds 8 MiB). Original had no cap; the caps are a safety deviation
+  (§8, D-10).
+- **Reliability:** one connection failure cannot crash the process; one bad packet
+  closes only that connection; malformed input is bounded.
+- **Security:** no DTD/XXE; no format-string logging of untrusted bytes; parameterized
+  shard updates; no secrets in logs; no `strcpy`/`sprintf`; explicit size checks.
+  Plain HTTP and plain TCP remain, matching the original trust model.
+- **Portability:** `replace::common` core builds without Winsock/ODBC. Windows-only
+  pieces: ODBC, TCP server, HTTP server, console.
+- **Maintainability:** no dead code; every deviation documented; tests readable.
+
+## 6. Parity matrix
+
+| C# source | C++ component | Phase |
+| --- | --- | --- |
+| `Security/Blowfish.cs` | `common/crypto/blowfish.*` | 2 |
+| `Security/Packet.cs`, `PacketReader/Writer`, exceptions | `common/net/packet.*` | 2 |
+| `Security/SecurityManager.cs`, `TransferBuffer.cs` | `common/net/security_manager.*`, `transfer_buffer.*` | 2 |
+| `Certification/*.cs` models and enums | `common/models/*` | 3 |
+| `Database/SqlDatabase.cs` | `common/db/odbc.*`, `connection_string.*` | 3 |
+| `Helper.cs` (DB load only), `Caller.cs` | explicit loaders, `current_function` helper | 3 |
+| `AsyncNetwork/*.cs` (server side) | `common/net/async_server.*`, `async_context.*`, `iasync_interface.*` | 4 |
+| `CertificationManager.cs` | `common/certification_manager.*` | 3 |
+| `ServerInterface.cs`, `ServerData.cs` | `certification/server_interface.*`, `server_data.*` | 5 |
+| `Billing/*.cs` (except the empty stub) | `common/billing/*` | 6 |
+| `Program.cs`, `Config/*` | `certification/main.cpp`, `common/config/*` | 5 |
+| NLog config/logging calls | `common/log.*` | 1 |
+| `ByteArrayExtensions.HexDump` | `common/util/hex.*` | 1 |
+| `EnumExtensions.HasFlags` | explicit bit tests | 2 |
+| `Unmanaged.cs` | explicit serializers (no runtime marshalling) | 2 |
+| `AsyncClient.cs` | omitted (no caller) | — |
+| `PaddedString/*` | omitted (no caller) | — |
+| `SecurityDesc/*` | omitted (only referenced by commented code) | — |
+| `Billing/Handlers/SilkConsumeHandler.cs` | omitted (empty class) | — |
+| `NLog.config`, `NLog.xsd`, `packages.config`, `App.config`, `app.manifest`, `AssemblyInfo.cs` | not applicable | — |
+
+## 7. Explicitly omitted C# surface
+
+`PaddedString16..2048`, `IPaddedString`, `SecurityDescription`,
+`SecurityDescriptionGroup`, `SecurityDescriptionGroupAssign`, `AsyncClient`,
+`AsyncToken`, `AsyncOperation`, `SilkConsumeHandler`, and the unused array/string
+overload matrix on `Packet`. None has a reachable caller in
+`Replace.Certification` or in the used billing paths. Packet functionality needed
+by the port is limited to scalars, byte arrays, marshalled models, position,
+remaining, lock, and framing.
+
+## 8. Approved deviations and decisions
+
+| ID | Decision | Reason and impact |
+| --- | --- | --- |
+| D-1 | Thread-per-connection blocking sockets instead of `SocketAsyncEventArgs` | Same lifecycle and ordering with far less platform code. No wire change. |
+| D-2 | Hand-written HTTP/1.1 server instead of `HttpListener` | Removes the URL-ACL/administrator dependency. Supports only what the billing clients use: the request line (method read but not restricted), decoded path and query, `Content-Length`, close after response. No keep-alive, chunked bodies, or TLS. |
+| D-3 | Built-in logger instead of NLog | Zero dependencies; console and file formats reproduce the configured NLog behavior. Console output is uncolored, and `HexDump` text keeps the original formatting quirks. `NLog.config` is not read. |
+| D-4 | ODBC instead of `System.Data.SqlClient` | No managed runtime. Connection strings are mapped; driver auto-detection; encryption defaults to off for legacy parity. ODBC exposes the batch's row-count results, so the cursor skips column-less results and stops at the first columned set, matching `SqlDataReader`'s result-set boundary. |
+| D-5 | Minimal JSON parser instead of `XmlSerializer` | Zero dependencies; strict RFC 8259 subset with no comments, duplicate names, or trailing content. Adds optional `OdbcDriver`. |
+| D-6 | Startup exits non-zero on DB/config/load failure | Original logged and later crashed. Same outcome, clearer diagnostics. |
+| D-7 | Billing handler failure returns 500 and keeps serving | Original unhandled exception killed the listener thread/process. Intended operational improvement; response contract for valid requests is unchanged. |
+| D-8 | OS CSPRNG for handshake material | Replaces `System.Random`. Protocol-invisible; stronger randomness. Injectable for tests. |
+| D-9 | CP1252 byte-string semantics | `varchar` and packet strings stay byte strings. `WriteAscii` reproduces the .NET Framework CP1252→UTF-7→ANSI path exactly as measured: bytes 0x00–0x7F pass through, 0xA0–0xFF survive as themselves, `+`/`+-` follow the UTF-7 rules (`A+B`→`A`, `+-`→`+`), and the 0x80–0x9F range does not round trip byte-for-byte (0x80→`?`, 0xE9→0xE9). One residual difference: .NET best-fit mappings for characters outside CP1252 (reachable only through a valid UTF-7 `+…-` escape) are not reproduced and encode as `?`. Verified against `tests/golden/ascii.txt`. |
+| D-10 | 8 MiB per-connection send backlog cap and 8 MiB receive backlog cap | Prevents unbounded memory growth. Original had no cap; no legitimate flow approaches it. The receive cap exists because received chunks queue until the tick thread delivers them (D-14). |
+| D-11 | Ctrl+C behaves like closing the window | Clean shutdown; no protocol impact. The window close is the primary path (D-17). |
+| D-12 | Fix: body state update on `0x2005` is applied; cord state update is not | C# updates bodies but only logs cords. Port preserves that asymmetry exactly. Not a fix; listed for clarity. |
+| D-13 | `SecurityManager` and `TransferBuffer` carry no internal lock | C# guarded every entry point with a private per-object lock. The port assigns one owner thread per connection (reader and writer both drain through the connection's tick), so the lock would only add contention. No wire change. |
+| D-14 | All application callbacks (`OnConnect`, `OnReceive`, `OnDisconnect`, `OnTick`) run on the thread that calls `AsyncServer::tick` | C# ran them on I/O completion threads and the main thread, relying on the app to lock. The port gives each connection one owner thread, which is what makes D-13 safe and removes app-level locking. Ordering per connection is unchanged: connect, then receives in arrival order, then tick. |
+| D-15 | 100 ms socket send/receive timeouts on accepted sockets instead of relying on `shutdown()` to break a blocked call in another thread | Winsock does not guarantee that `shutdown()` from another thread wakes a blocked `recv`/`send`, and closing the handle under a blocked call races. Timeouts make shutdown bounded and deterministic; no wire change, and idle connections only re-check a flag. |
+| D-16 | Configuration file is JSON instead of XML, and the build installs it next to the executable | Owner request. Field names and semantics are unchanged; `Billing.Port` is an integer literal rather than an attribute string. The POST_BUILD step copies `config/Certification.json` to `Config/Certification.json` beside the binary only when the destination is absent, so operator edits survive rebuilds. |
+| D-17 | `GenZCert.exe` is a single Win32 GUI application that hosts both the certification server and the cluster dashboard | Owner request: one file, no separate console binary. The server's tick loop runs on a dedicated thread and the main thread pumps the window; the dashboard reads the graph the server already loaded rather than opening a second ODBC connection, so the map and the handlers cannot disagree. Protocol bytes, ordering, and database writes are unchanged: the handlers still run only on the tick thread. Consequences: MSVC-only (Direct2D/DirectWrite), the console lifecycle (ESC, Ctrl+C) is replaced by closing the window, and the MinGW preset builds the portable core with `SRO_BUILD_SERVER=OFF`. |
+| D-18 | Dashboard `Browse` writes per-module executable overrides to `Config/Modules.json` beside the binary instead of a `Cluster:Modules:<Module>:Executable` setting in the reference loader's own config file | The port has no loader config; one small JSON object mapping module name to absolute path keeps the choice next to `Config/Certification.json`, so a deployment moves as one folder. The dashboard is the only writer, a malformed or missing file degrades to "start from this binary's folder", and no database row or wire byte changes. |
+| D-19 | A second binary, `GenZCertConfigEditor.exe`, edits `Config/Certification.json` and browses the certification database | Owner request. It is a window application, not part of the server: `GenZCert.exe` still hosts the server and the dashboard alone (D-17). The editor links the same portable model, configuration parser, JSON writer, and ODBC layer, so the document it writes is the document the server reads; the writer is covered by round-trip tests. Saving writes a temporary file and swaps it in, so a failed write cannot truncate a working config. Database browsing is read-only (`SELECT TOP 200 *`, un-prefixed table names). MSVC-only, like the server; the MinGW preset still builds only the portable core. |
+| D-23 | The editor is a Direct2D/DirectWrite window rather than a console menu, and it offers typed text fields instead of prompts | Owner request: modern GUI. It reuses the dashboard's rendering approach and palette, so the two binaries look like one product, and it resolves `Config/Certification.json` against the working directory exactly as the server does. Every field is edited in place with a caret, Tab/Shift+Tab move between fields, Ctrl+S and the `Save` button both write, and the footer says `Saved` or `Unsaved changes`. Validation mirrors `parse_config`: a missing required string or a port outside 1-65535 marks the offending field and refuses the save, so the editor cannot produce a document the server rejects. Form logic lives in `editor_model.cpp`, which is tested without a window. The database page connects on demand with the form's current values, so a corrected connection string can be tried before it is saved. |
+| D-20 | The certification body's monitor is lit from the first frame | Owner request. The reference map lights a body only while its process runs, and this process is the certification module, so its own node would otherwise read as stopped. No other node lights without a process this window started, so the distinction between "running elsewhere" and "running here" survives. |
+| D-21 | `Start all` launches one module every three seconds instead of all at once | Owner request. The chain runs on a one-shot timer on the window thread, so the window stays responsive while the modules come up in ascending body-id order — Certification, GlobalManager, MachineManager, DownloadServer, GatewayServer, FarmManager, SR_ShardManager, AgentServer, SR_GameServer. That leading number is the body id the map prints, not the module table's id, so the launch order is the certificate chain's order even where the module ids differ; `Stop all` and window close cancel any pending launch. Arrangement of the started windows happens after the last launch, as in the reference window. |
+| D-22 | Action pills lift to a light accent tint under the pointer | Owner request. Hover is cosmetic only: it never enables a pill the click path would refuse, and a disabled pill keeps its disabled colours so the pointer cannot promise an action. |
+| D-24 | Connection strings, the billing endpoint and its whitelist are stored as DPAPI blobs, output is redacted at the logger, and the editor can update database cells with a confirmation step | Owner request: encrypt the configuration and hide process output from a reader of the files. (a) `CertificationConnectionString`, `Billing.IP`, `Billing.ConnectionString`, and each `WhitelistHosts`/`WhitelistIPs` entry are written as `dpapi:` + base64 of `CryptProtectData` output (current user, current machine); the loader reveals them before validation and mapping and still accepts plaintext, so an existing file keeps working and a hand-edited one is not locked out. `Billing.Port` stays a JSON number because the schema types it as an integer, and driver names stay readable because they are not secret, so an operator can still correct a port or driver by hand. (b) Redaction happens once in `Logger::write` before the console, file, and dashboard sinks, and again wherever the dashboard prints a connection string or path, so masking cannot be skipped by adding a sink. Packet bytes, ordering, and wire strings are untouched: encrypting the wire would break third-party SRO clients. (c) The editor's database grid writes one cell at a time through a parameterised `UPDATE`, refuses primary-key columns, treats an emptied cell as SQL `NULL`, re-reads the row to detect a concurrent change, and requires an explicit confirmation dialog naming the table, column, old value, and new value; a rejection from the server (for example a foreign-key or `NOT NULL` violation) is shown in the footer and leaves the grid reloadable. This supersedes the "read-only" clause of D-19. |
+| D-25 | The certification loader selects the deployed `SRO_CERTIFICATION` column names (`nID`, `szName`, `nFarmID`, …) and reads `ServerBody.Service` | Compatibility with the database the owner actually runs. The C# solution's `SELECT ID, Name, …` batch fails on that schema with `Invalid column name 'ID'`, so the server could not start its monitor at all. The port therefore selects the `n…`/`sz…` spellings in the original column *order*; the position readers, the model layout, the load order, and every wire byte are unchanged, because the names are read-only SQL and never travel on the wire. Two consequences: `Shard` has no `ShardManagerID` column, so that field keeps its default, and `nListenerPort` supplies `ServerBody.BindPort`. `Service` (absent from the C# model) is read into a non-serialized `ServerBody::service` flag: the dashboard draws only bodies with `Service = 1`, which is exactly what `_UpdateAgentCount` switches. The shard writes that live in the same file also take the deployed spellings (`UPDATE Shard SET szName = ? WHERE nID = ?`). Databases still named the C# way are not supported; that schema is no longer deployed and the recorded fixtures remain the parity oracle. |
+| D-26 | The dashboard's `Setting` entry and its DPI handling | Owner request: the strip shows flat text tabs and the window must stay crisp when Windows scales it. `Setting` starts `GenZCertConfigEditor.exe` from this binary's folder and, when an editor this window started is still running or a `GenZCertConfigEditorWindow` already exists, brings that window to the foreground and logs `the configuration editor is already open.` instead of starting a second copy, so two editors can never interleave saves of the same file. The process handle is closed when the editor exits and at shutdown. All five strip entries (four pages plus `Setting` and `Reload`) draw through one routine: flat text, no icon, no cap, accent-blue text on a light grey fill when active, a lighter tint on hover. DPI awareness is per-monitor-v2, set before the window is created, with `SetProcessDPIAware` as the fallback; the initial size, the minimum size, the strips, and the map are scaled from logical units by the monitor's DPI, so hit targets match what is drawn. |
+| D-27 | The editor appends rows and changes the agent count and shard settings through the schema's stored procedures | Owner request: the database page must add rows, not only edit them, and the shard knobs must go through the supported path. (a) `Add row` appends an empty draft row that is edited locally; only the cells the operator filled in are named in the `INSERT`, so an identity column or a default keeps the server's value, and an empty or `NULL` cell is omitted rather than written as an empty string. Key columns are editable on the pending row only (an existing row's key is still refused), Escape discards the draft, and a successful insert re-reads the table. (b) The three maintenance buttons issue the schema's own procedures through the ODBC call escape (`{call [dbo].[_UpdateAgentCount] (?)}`, `{call [dbo].[_UpdateShardMaxUser] (?, ?)}`, `{call [dbo].[_UpdateShardName] (?, ?)}`), with the values bound as parameters and validated first: agent count 1–8, shard id 0–32767, max users 1–32767, shard name 1–32 bytes. The same ranges the server's columns can hold, so a rejected value never reaches SQL Server. (c) The editor's table list scrolls, so all nine tables stay reachable in a short window, and the wheel goes to whichever of the list or the grid the pointer is over. |
+| D-28 | The dashboard's `Reload` entry and `F5` re-read the configuration and the certification database in place, and the map opens at 80 % | Owner request. (a) `Reload` is a fifth flat strip entry and `F5` is its shortcut; both raise a flag that the server's tick thread consumes, because that thread is the only one that touches the graph the packet handlers serve from. The tick thread re-reads `Config/Certification.json` (so a corrected file is picked up, not only a corrected database row), opens a fresh ODBC connection, reads the nine tables, and replaces the rows of the existing `CertificationManager` rather than the manager itself: `CertificationManager::reload` resolves the new graph in a temporary manager first and adopts its storage, so a failed reload throws before anything is swapped and the previous graph stays in service. `CertificationDatabase::reload` likewise only replaces its connection after the load succeeds. A changed bind endpoint is logged as a warning because the listener stays bound to the endpoint it opened with; the process has to restart to move it. If the server never started, `Reload` logs that it is unavailable instead of pretending to work. (b) The default and reset zoom is 80 % instead of 90 %, applied by `fit_view` and by the `F` shortcut. No packet, wire string, or opcode changes. |
+| D-29 | The editor's database page puts the shard-maintenance sub-section under the browser, gives both bands a drawn scroll bar, and defaults Shard ID to `64` | Owner request. (a) Geometry only: the four connection inputs stay under the title, the table list and grid take the middle of the page, and the maintenance divider, caption, four inputs, and three buttons are measured up from the bottom edge, so they read as a sub-section of the database page rather than a separate block above the browser. Paint order is unchanged. (b) The table list and the grid each draw a 6 px vertical scroll bar in a reserved strip on their right edge: the thumb is proportional with a 24 px floor, hidden when the content fits, and moved by the wheel, a press anywhere on the track, or a thumb drag with mouse capture. The old `scroll for more` grid hint is gone because the thumb now carries that information. (c) The Shard ID box shared by `Set shard max users` and `Set shard name` starts at `64`, the shard id the deployed database uses; it stays editable. |
+
+Bug compatibility is intentional: `0x631C` produces no reply; `0x6003` does not
+compare the requested IP with the socket peer (TODO in the original); the
+certification body is moved last; empty tables only log Fatal.
+
+## 9. Acceptance criteria
+
+1. MSVC x64 CMake configure/build succeeds with `/W4 /permissive-` and no warnings
+   in ported code. MinGW portable-core build succeeds with `-Wall -Wextra`.
+2. `ctest` passes all unit, golden, and loopback integration tests.
+3. Golden parity for:
+   - Blowfish standard vectors plus C#-generated samples;
+   - security table digest and samples;
+   - count/CRC/`GenerateValue`/`G_pow_X_mod_P`/`KeyTransformValue` sequences;
+   - `FormatPacket` byte streams for plain, security-bytes, and Blowfish modes;
+   - massive-packet assembly;
+   - model sizes and populated model bytes;
+   - full acknowledge list bytes;
+   - ASCII/CP1252 read/write edge cases.
+4. Protocol integration test with two real `SecurityManager` peers over loopback:
+   `0x5000`/`0x9000` handshake, `0x2001`, successful and failed `0x6003`,
+   `0x6005`, `0x2005`, `0x6008` with `0x6310` (fake DB), `0x631C` no reply, unknown
+   opcode logging path.
+5. Billing integration test: whitelist allow/deny, server-state body, silk body and
+   checksum, invalid `JID`, 500 path, serial handling.
+6. Dashboard: `GenZCert.exe` builds under MSVC with no warnings as a single Win32
+   GUI binary, opens with the live topology (or the demo map when the database is
+   unreachable), and the layout and graph-source unit tests pass; a card click fills
+   the detail panel. Closing the window exits the process within a second and
+   releases the certification and billing ports. The MinGW matrix builds only the
+   portable core and contains no GUI sources.
+7. `GenZCertConfigEditor.exe` builds under MSVC with no warnings (D-19); its saved
+   document parses back through `parse_config` with every field intact, which the
+   configuration writer tests assert. A saved connection string, billing IP, and
+   whitelist entry are `dpapi:` blobs that read back through `reveal`, the file
+   contains no readable password, host, or IP, and a plaintext document still
+   loads. A database cell write is parameterised, refuses key columns, and refuses
+   a row that changed after it was read (D-24).
+8. No C# file modified during the port (verified by hashes at the time; the C#
+   tree has since been removed from the repository).
+9. Live checks not possible in this environment are named in the final report:
+   minimal live SQL Server coverage, real SRO modules, production traffic.
+
+## 10. Risks and mitigations
+
+| Risk | Mitigation |
+| --- | --- |
+| .NET Framework marshalling/serialization edge cases (ByValTStr truncation, CP1252/UTF-7, packed sizes) | C# golden generator using .NET Framework 4.8 `csc`; fixture tests before porting dependent code. |
+| Security handshake role inversion is easy to get wrong | Encode as an explicit mode and golden-test the `0x5000`/`0x9000` flow; integration test asserts pre-handshake rejection. |
+| ODBC driver differences (18 defaults to encryption) | Driver fallback list; explicit `Encrypt=no` default; connection mapping tests; document operator override. |
+| Threading regressions (use-after-free, deadlock, ordering) | Shared ownership, single shutdown path, FIFO writer queue, loopback stress test with concurrent connects. |
+| Protocol bug "fixes" by well-meaning cleanup | PRD deviation table; reviewers compare against C#; golden bytes. |
+| No live SQL Server in the dev environment | Fake row/provider tests; optional env-gated integration test; explicit "not verified" report. |
+
+## 11. Open questions for approval
+
+1. Is the approved deviation set in §8 acceptable, especially D-6/D-7 (fail fast,
+   keep serving on billing errors) and D-10 (backlog cap)?
+2. Is omitting the unreachable C# types in §7 acceptable under "full parity"?
+3. Is Windows x64 with MSVC the required release build, with MinGW only as a
+   portable-core check?

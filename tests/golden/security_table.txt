@@ -1,0 +1,17 @@
+# Source: SecurityManager.global_security_table (generated at type initialisation).
+# Each entry is recorded as the 4-byte little-endian form of the uint table entry.
+# The digest covers the whole table in that same byte order (0x10000 entries).
+security_table.length	00000100
+security_table.entry.0000	00000000
+security_table.entry.0001	FFA17A1C
+security_table.entry.0002	FE43F538
+security_table.entry.0003	01E28F24
+security_table.entry.8000	00000000
+security_table.entry.8001	96300777
+security_table.entry.8002	2C610EEE
+security_table.entry.8003	BA510999
+security_table.entry.fffc	F56A0B34
+security_table.entry.fffd	BFE80E0E
+security_table.entry.fffe	7AB5051A
+security_table.entry.ffff	30370020
+security_table.sha256	C91F698349B0E0AA783AD990067847F865F2DA1AF63DE9EA9D094F165D3A8684

@@ -1,0 +1,3118 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "editor/editor_window.hpp"
+
+#include "editor/editor_db_edit.hpp"
+#include "editor/editor_model.hpp"
+
+#include "common/config/certification_config.hpp"
+#include "common/db/connection_string.hpp"
+#include "common/db/odbc.hpp"
+
+#include <d2d1.h>
+#include <d2d1helper.h>
+#include <dwmapi.h>
+#include <dwrite.h>
+#include <wrl/client.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+using replace::editor::ConfigForm;
+using replace::editor::EditorOptions;
+using replace::editor::Field;
+using replace::editor::FormError;
+using replace::editor::kFieldCount;
+
+constexpr wchar_t kWindowClass[] = L"GenZCertConfigEditorWindow";
+constexpr wchar_t kWindowTitle[] = L"GenZCert \x2014 Configuration";
+constexpr UINT_PTR kCaretTimer = 1;
+
+/// Sidebar pages.
+enum class Page : int {
+  configuration = 0,
+  database = 1,
+};
+
+// Layout constants in 96 DPI logical units.
+constexpr float kSidebarWidth = 212.0F;
+constexpr float kStatusHeight = 26.0F;
+constexpr float kLabelHeight = 15.0F;
+constexpr float kBoxHeight = 32.0F;
+constexpr float kRowGap = 16.0F;
+constexpr float kSectionGap = 22.0F;
+constexpr float kPadding = 20.0F;
+constexpr float kButtonHeight = 34.0F;
+constexpr float kGridRowHeight = 24.0F;
+constexpr float kGridHeaderHeight = 26.0F;
+
+/// One form row. `right` is `Field::count` for a full-width field.
+struct FormRow final {
+  Field left = Field::count;
+  Field right = Field::count;
+  bool section = false;
+};
+
+constexpr std::array<FormRow, 7> kFormRows{{
+    {Field::certification_connection_string, Field::count, false},
+    {Field::odbc_driver, Field::count, false},
+    {Field::billing_ip, Field::billing_port, true},
+    {Field::billing_connection_string, Field::count, false},
+    {Field::billing_odbc_driver, Field::count, false},
+    {Field::whitelist_hosts, Field::count, true},
+    {Field::whitelist_ips, Field::count, false},
+}};
+
+[[nodiscard]] D2D1_COLOR_F rgb(std::uint32_t value, float alpha = 1.0F) {
+  return D2D1::ColorF(value, alpha);
+}
+
+namespace palette {
+constexpr std::uint32_t background = 0xF1F3F6;
+constexpr std::uint32_t sidebar = 0xFBFCFD;
+constexpr std::uint32_t card = 0xFFFFFF;
+constexpr std::uint32_t border = 0xE2E6EB;
+constexpr std::uint32_t border_strong = 0xC3CBD4;
+constexpr std::uint32_t text = 0x1F2429;
+constexpr std::uint32_t muted = 0x6C7480;
+constexpr std::uint32_t faint = 0x9AA2AC;
+constexpr std::uint32_t accent = 0x2F7CF6;
+constexpr std::uint32_t accent_soft = 0xE8F0FE;
+constexpr std::uint32_t accent_hover = 0x3D88F7;
+constexpr std::uint32_t danger = 0xC0392B;
+constexpr std::uint32_t grid_header = 0xF5F7FA;
+}  // namespace palette
+
+/// Declares this process DPI aware, once, before any window exists. Without it the
+/// system reports 96 DPI for a scaled display and then bitmap-stretches the
+/// Direct2D output, which blurs text and inflates every padding and gap. This
+/// mirrors the dashboard's helper (PRD D-25).
+void enable_per_monitor_dpi() {
+  const DPI_AWARENESS_CONTEXT context = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
+  if (SetProcessDpiAwarenessContext(context) == FALSE) {
+    SetProcessDPIAware();
+  }
+}
+
+/// A table's contents as the grid shows them.
+struct TableView final {
+  std::string name;
+  std::vector<std::string> columns;
+  std::vector<std::vector<std::string>> rows;
+};
+
+/// Selection inside a text field as a half-open range, always ordered low to
+/// high. Declared here because drawing and editing both need it.
+struct Selection final {
+  std::size_t begin = 0;
+  std::size_t end = 0;
+  [[nodiscard]] bool empty() const noexcept { return begin == end; }
+};
+
+struct App final {
+  HWND window = nullptr;
+  EditorOptions options;
+
+  Page page = Page::configuration;
+
+  ConfigForm form;
+  ConfigForm saved;
+
+  Field focused = Field::count;
+  /// Caret index in UTF-16 units of the field's text.
+  std::size_t caret = 0;
+  /// Selection anchor: the caret end that stays put. With `caret` this describes
+  /// a range, so a field's text can be selected, replaced and copied.
+  std::size_t selection_anchor = 0;
+  /// True while dragging out a selection, so re-clicking does not reset the anchor.
+  bool selecting = false;
+  /// Caret phase, toggled by `kCaretTimer`.
+  bool caret_on = true;
+  float scroll = 0.0F;
+  float grid_scroll = 0.0F;
+  /// Vertical scroll of the row area. Without it, a table taller than the card
+  /// would have rows that exist but cannot be reached or edited.
+  float grid_vscroll = 0.0F;
+  /// Scroll of the table list, which holds more tables than fit at the smallest
+  /// window. Separate from `grid_vscroll`: the two are scrolled at different times.
+  float table_vscroll = 0.0F;
+  /// True while the pointer drags that band's scrollbar thumb. Cleared on release,
+  /// on leaving the page, and when the mouse capture is lost.
+  bool table_drag = false;
+  bool grid_drag = false;
+
+/// Database page: the instance and database are required before any table can
+/// be opened, so an accidental click cannot query the wrong server.
+  std::string db_instance;
+  std::string db_database;
+  std::string db_user;
+  std::string db_password;
+  /// Which connection input has focus, and where its caret is. The database page
+  /// has its own fields, so it cannot borrow the form's `focused`.
+  int db_field = -1;
+  std::size_t db_caret = 0;
+  std::size_t db_anchor = 0;
+  bool database_ready = false;
+  /// True once a connection is open, so the header button reads `Disconnect` and
+  /// the table list becomes clickable.
+  bool connected = false;
+  /// Row/cell editing. `grid_row` and `grid_column` are -1 when nothing is being
+  /// edited; `grid_edit` holds the draft text.
+  int grid_row = -1;
+  int grid_column = -1;
+  std::wstring grid_edit;
+  std::size_t grid_caret = 0;
+  /// Confirmation dialog the operator must answer before a write lands.
+  bool confirming_write = false;
+  std::string pending_write;
+  std::string pending_write_description;
+  /// Index in `table.rows` of the row being added, or -1. Edits to that row are
+  /// local until `Insert row` is pressed, so a half-typed row is never sent.
+  int pending_row = -1;
+  /// Shard-maintenance inputs. They drive the three stored procedures rather than
+  /// a cell, so they live beside `table`, not in it.
+  std::string maint_agent_count = "1";
+  std::string maint_shard_id = "64";
+  std::string maint_max_user = "1000";
+  std::string maint_shard_name;
+
+  Field hot_field = Field::count;
+  int hot_nav = -1;
+  int hot_db_field = -1;
+  bool save_hot = false;
+  bool reload_hot = false;
+  bool connect_hot = false;
+  int hot_table = -1;
+  /// Which of the three maintenance buttons is under the pointer, or -1.
+  int maint_hot = -1;
+  bool insert_hot = false;
+
+  /// Field the last failed save complained about, cleared on the next edit.
+  Field error_field = Field::count;
+  /// True while `TME_LEAVE` is armed, so hover is not re-registered every move.
+  bool tracking_mouse = false;
+  /// Last client-space pointer position. `WM_SETCURSOR` fires without mouse
+  /// coordinates, so the shape it picks is chosen from this.
+  D2D1_POINT_2F last_cursor{0.0F, 0.0F};
+
+  std::string status = "Ready.";
+  bool status_warning = false;
+
+  /// Connection the database page browses. It is a plain connection rather than
+  /// `CertificationDatabase`: that type loads the nine modern tables on open and
+  /// so refuses a server whose tables are named `_Shard` and so on, which is
+  /// exactly the server whose maintenance procedures the page calls.
+  std::unique_ptr<replace::common::db::OdbcConnection> database;
+  std::string database_note = "Not connected.";
+  TableView table;
+  int selected_table = -1;
+
+  UINT dpi = 96;
+
+  ComPtr<ID2D1Factory> d2d;
+  ComPtr<IDWriteFactory> dwrite;
+  ComPtr<ID2D1HwndRenderTarget> target;
+  ComPtr<ID2D1SolidColorBrush> solid;
+
+  ComPtr<IDWriteTextFormat> fmt_title;
+  ComPtr<IDWriteTextFormat> fmt_subtitle;
+  ComPtr<IDWriteTextFormat> fmt_label;
+  ComPtr<IDWriteTextFormat> fmt_field;
+  ComPtr<IDWriteTextFormat> fmt_button;
+  ComPtr<IDWriteTextFormat> fmt_nav;
+  ComPtr<IDWriteTextFormat> fmt_grid;
+  ComPtr<IDWriteTextFormat> fmt_grid_head;
+  ComPtr<IDWriteTextFormat> fmt_status;
+};
+
+/// The focused field's selected range. Defined with the input helpers below and
+/// declared here so `draw_field` can paint the selection.
+[[nodiscard]] Selection selection_of(const App& app);
+
+// Helpers shared between the table loader, the drawing code and the click
+// handler. Declared here because the loader runs before the drawing block.
+void cancel_cell_edit(App& app);
+[[nodiscard]] std::vector<float> grid_column_widths(const App& app);
+[[nodiscard]] bool cell_at(const App& app, D2D1_SIZE_F size, D2D1_POINT_2F cursor,
+                           int& row, int& column);
+void begin_cell_edit(App& app, int row, int column);
+void commit_cell_edit(App& app);
+
+// ---------------------------------------------------------------------------
+// Conversions and small helpers
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] std::wstring widen_utf8(std::string_view text) {
+  if (text.empty()) {
+    return {};
+  }
+  const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                         nullptr, 0);
+  if (length <= 0) {
+    return {};
+  }
+  std::wstring result(static_cast<std::size_t>(length), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(), length);
+  return result;
+}
+
+[[nodiscard]] std::string narrow_utf8(std::wstring_view text) {
+  if (text.empty()) {
+    return {};
+  }
+  const int length = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                         nullptr, 0, nullptr, nullptr);
+  if (length <= 0) {
+    return {};
+  }
+  std::string result(static_cast<std::size_t>(length), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(), length,
+                      nullptr, nullptr);
+  return result;
+}
+
+[[nodiscard]] D2D1_SIZE_F client_size(const App& app) {
+  RECT bounds{};
+  GetClientRect(app.window, &bounds);
+  const float scale = 96.0F / static_cast<float>(app.dpi == 0 ? 96 : app.dpi);
+  return D2D1::SizeF(static_cast<float>(bounds.right - bounds.left) * scale,
+                     static_cast<float>(bounds.bottom - bounds.top) * scale);
+}
+
+[[nodiscard]] D2D1_POINT_2F mouse_point(const App& app, LPARAM position) {
+  const float scale = 96.0F / static_cast<float>(app.dpi == 0 ? 96 : app.dpi);
+  return D2D1::Point2F(static_cast<float>(GET_X_LPARAM(position)) * scale,
+                       static_cast<float>(GET_Y_LPARAM(position)) * scale);
+}
+
+[[nodiscard]] bool inside(D2D1_POINT_2F point, const D2D1_RECT_F& rect) {
+  return point.x >= rect.left && point.x <= rect.right && point.y >= rect.top &&
+         point.y <= rect.bottom;
+}
+
+void draw_text(ID2D1RenderTarget& target, std::wstring_view text, IDWriteTextFormat* format,
+               const D2D1_RECT_F& bounds, ID2D1Brush* brush) {
+  if (text.empty() || format == nullptr) {
+    return;
+  }
+  target.DrawText(text.data(), static_cast<UINT32>(text.size()), format, bounds, brush,
+                  D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+}
+
+[[nodiscard]] const wchar_t* field_label(Field field) {
+  switch (field) {
+    case Field::certification_connection_string:
+      return L"Certification connection string";
+    case Field::odbc_driver:
+      return L"Certification ODBC driver";
+    case Field::billing_ip:
+      return L"Billing IP";
+    case Field::billing_port:
+      return L"Billing port";
+    case Field::billing_connection_string:
+      return L"Billing connection string";
+    case Field::billing_odbc_driver:
+      return L"Billing ODBC driver";
+    case Field::whitelist_hosts:
+      return L"Whitelist hosts";
+    case Field::whitelist_ips:
+      return L"Whitelist IPs";
+    case Field::count:
+      break;
+  }
+  return L"";
+}
+
+[[nodiscard]] const wchar_t* field_hint(Field field) {
+  switch (field) {
+    case Field::odbc_driver:
+    case Field::billing_odbc_driver:
+      return L"auto-detect when empty";
+    case Field::certification_connection_string:
+    case Field::billing_connection_string:
+      return L"Data Source=...;Initial Catalog=...;User ID=...;Password=...";
+    case Field::whitelist_hosts:
+      return L"localhost, silk.example \x2014 comma separated, optional";
+    case Field::whitelist_ips:
+      return L"127.0.0.1 \x2014 comma separated, optional";
+    case Field::billing_ip:
+      return L"127.0.0.1";
+    case Field::billing_port:
+      return L"8080";
+    case Field::count:
+      break;
+  }
+  return L"";
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] D2D1_RECT_F content_rect(D2D1_SIZE_F size) {
+  return D2D1::RectF(kSidebarWidth, 0.0F, size.width,
+                     std::max(0.0F, size.height - kStatusHeight));
+}
+
+[[nodiscard]] D2D1_RECT_F status_rect(D2D1_SIZE_F size) {
+  return D2D1::RectF(0.0F, std::max(0.0F, size.height - kStatusHeight), size.width,
+                     size.height);
+}
+
+[[nodiscard]] D2D1_RECT_F nav_rect(std::size_t index) {
+  const float top = 78.0F + static_cast<float>(index) * 40.0F;
+  return D2D1::RectF(12.0F, top, kSidebarWidth - 12.0F, top + 34.0F);
+}
+
+[[nodiscard]] D2D1_RECT_F card_rect(D2D1_SIZE_F size) {
+  const D2D1_RECT_F content = content_rect(size);
+  return D2D1::RectF(content.left + 26.0F, content.top + 96.0F, content.right - 26.0F,
+                     std::max(content.top + 97.0F, content.bottom - 20.0F));
+}
+
+/// Height of one form row, excluding any section gap before it.
+constexpr float kRowHeight = kLabelHeight + 6.0F + kBoxHeight + kRowGap;
+
+/// Un-scrolled top of a row relative to the card's top edge. A section gap is
+/// inserted *before* the row that starts a section, so the divider sits inside it.
+[[nodiscard]] float row_offset(std::size_t row) {
+  float top = kPadding;
+  for (std::size_t index = 0; index < row; ++index) {
+    top += kRowHeight;
+  }
+  for (std::size_t index = 1; index <= row && index < kFormRows.size(); ++index) {
+    if (kFormRows[index].section) {
+      top += kSectionGap;
+    }
+  }
+  return top;
+}
+
+/// Field box for one row, in screen space.
+struct RowBoxes final {
+  D2D1_RECT_F label{};
+  D2D1_RECT_F left{};
+  D2D1_RECT_F right{};
+};
+
+[[nodiscard]] RowBoxes row_boxes(const App& app, D2D1_SIZE_F size, std::size_t row) {
+  const D2D1_RECT_F card = card_rect(size);
+  const float top = card.top + row_offset(row) - app.scroll;
+  const float left = card.left + kPadding;
+  const float right = card.right - kPadding;
+
+  RowBoxes boxes;
+  boxes.label = D2D1::RectF(left, top, right, top + kLabelHeight);
+  const float box_top = top + kLabelHeight + 6.0F;
+  if (kFormRows[row].right == Field::count) {
+    boxes.left = D2D1::RectF(left, box_top, right, box_top + kBoxHeight);
+  } else {
+    constexpr float kGutter = 14.0F;
+    const float split = left + (right - left - kGutter) * 0.62F;
+    boxes.left = D2D1::RectF(left, box_top, split, box_top + kBoxHeight);
+    boxes.right = D2D1::RectF(split + kGutter, box_top, right, box_top + kBoxHeight);
+  }
+  return boxes;
+}
+
+[[nodiscard]] float form_content_height() {
+  return row_offset(kFormRows.size()) + kPadding;
+}
+
+/// Action buttons in the content header: `Reload` then `Save` for the form page,
+/// `Connect` for the database page. Returned in draw order.
+struct HeaderButtons final {
+  D2D1_RECT_F primary{};
+  D2D1_RECT_F secondary{};
+};
+
+[[nodiscard]] HeaderButtons header_buttons(D2D1_SIZE_F size, bool two) {
+  const D2D1_RECT_F content = content_rect(size);
+  const float top = content.top + 30.0F;
+  const float right = content.right - 26.0F;
+  HeaderButtons buttons;
+  const float primary_width = 96.0F;
+  buttons.primary = D2D1::RectF(right - primary_width, top, right, top + kButtonHeight);
+  if (two) {
+    const float secondary_width = 88.0F;
+    constexpr float kGap = 8.0F;
+    buttons.secondary = D2D1::RectF(buttons.primary.left - kGap - secondary_width, top,
+                                    buttons.primary.left - kGap, top + kButtonHeight);
+  }
+  return buttons;
+}
+
+/// Database page inputs, in draw order. The database cannot be opened until the
+/// instance and the database name are both filled in, which is what keeps a stray
+/// click from querying whatever server the file happened to name.
+///
+/// The first four open the connection; the last four feed the shard-maintenance
+/// procedures. They share this enum so typing, caret, painting and hit-testing
+/// need no separate code path.
+enum class DbField : int {
+  instance = 0,
+  database = 1,
+  user = 2,
+  password = 3,
+  agent_count = 4,
+  shard_id = 5,
+  max_user = 6,
+  shard_name = 7,
+  count = 8,
+};
+
+inline constexpr int kDbFieldCount = static_cast<int>(DbField::count);
+
+/// Top of the connection block on the database page. Below the subtitle, so the
+/// first label never overlaps the note under the title.
+[[nodiscard]] float db_block_top(D2D1_SIZE_F size) {
+  return content_rect(size).top + 108.0F;
+}
+
+/// Row of shard-maintenance buttons anchored under the browser. The block sits at
+/// the bottom of the page so the database browser above it gets every pixel the
+/// window has left; that is the section the operator uses most.
+[[nodiscard]] float maintenance_buttons_top(D2D1_SIZE_F size) {
+  return content_rect(size).bottom - 20.0F - kButtonHeight;
+}
+
+/// Field box for one connection input. Two per row, so the instance and the
+/// database name are visible together and the credentials sit below them.
+///
+/// The first four are the connection block under the title. The last four belong
+/// to the shard-maintenance sub-section and are measured up from the bottom of the
+/// page, so the browser in between can take the remaining height at any window
+/// size.
+[[nodiscard]] D2D1_RECT_F db_field_rect(D2D1_SIZE_F size, int index) {
+  const D2D1_RECT_F content = content_rect(size);
+  const float left = content.left + 26.0F;
+  const float right = content.right - 26.0F;
+  constexpr float kGutter = 18.0F;
+  constexpr float kRowPitch = 15.0F + 6.0F + kBoxHeight + 10.0F;
+  const float width = (right - left - kGutter) / 2.0F;
+  const int column = index % 2;
+  float top = 0.0F;
+  if (index < static_cast<int>(DbField::agent_count)) {
+    const int row = index / 2;
+    top = db_block_top(size) + static_cast<float>(row) * kRowPitch;
+  } else {
+    // Maintenance rows count down from the button row: row 1 is the last field
+    // row, row 0 sits one pitch above it.
+    const int row = index / 2 - static_cast<int>(DbField::agent_count) / 2;
+    top = maintenance_buttons_top(size) - 18.0F - kBoxHeight -
+          static_cast<float>(1 - row) * kRowPitch;
+  }
+  const float x = column == 0 ? left : left + width + kGutter;
+  return D2D1::RectF(x, top, x + width, top + kBoxHeight);
+}
+
+/// Label above one connection input.
+[[nodiscard]] D2D1_RECT_F db_label_rect(D2D1_SIZE_F size, int index) {
+  const D2D1_RECT_F box = db_field_rect(size, index);
+  return D2D1::RectF(box.left, box.top - kLabelHeight - 6.0F, box.right, box.top - 6.0F);
+}
+
+/// Bottom of the connection inputs, above the maintenance section header.
+[[nodiscard]] float db_connection_bottom(D2D1_SIZE_F size) {
+  const D2D1_RECT_F last = db_field_rect(size, static_cast<int>(DbField::password));
+  return last.bottom;
+}
+
+/// Row of shard-maintenance buttons, under the maintenance inputs: three across,
+/// the same width as the two-column input block above them.
+inline constexpr int kMaintenanceButtonCount = 3;
+
+/// One entry per button, in draw and click order.
+inline constexpr replace::editor::MaintenanceAction kMaintenanceButtons[kMaintenanceButtonCount] = {
+    replace::editor::MaintenanceAction::agent_count,
+    replace::editor::MaintenanceAction::shard_max_user,
+    replace::editor::MaintenanceAction::shard_name};
+
+[[nodiscard]] const wchar_t* maintenance_button_label(int index) {
+  switch (kMaintenanceButtons[index]) {
+    case replace::editor::MaintenanceAction::agent_count:
+      return L"Set agent count";
+    case replace::editor::MaintenanceAction::shard_max_user:
+      return L"Set shard max users";
+    case replace::editor::MaintenanceAction::shard_name:
+      return L"Set shard name";
+  }
+  return L"";
+}
+
+[[nodiscard]] D2D1_RECT_F maintenance_button_rect(D2D1_SIZE_F size, int index) {
+  const D2D1_RECT_F content = content_rect(size);
+  const float left = content.left + 26.0F;
+  const float right = content.right - 26.0F;
+  constexpr float kGutter = 12.0F;
+  const float width = (right - left - kGutter * (kMaintenanceButtonCount - 1)) /
+                      static_cast<float>(kMaintenanceButtonCount);
+  const float top = maintenance_buttons_top(size);
+  const float x = left + static_cast<float>(index) * (width + kGutter);
+  return D2D1::RectF(x, top, x + width, top + kButtonHeight);
+}
+
+/// Divider and caption above the maintenance sub-section, below the browser.
+[[nodiscard]] float maintenance_divider_top(D2D1_SIZE_F size) {
+  return db_field_rect(size, static_cast<int>(DbField::agent_count)).top - 46.0F;
+}
+
+/// Top of the database browser: under the four connection inputs.
+[[nodiscard]] float db_browser_top(D2D1_SIZE_F size) {
+  return db_connection_bottom(size) + 18.0F;
+}
+
+/// Bottom of the browser, where the maintenance sub-section starts.
+[[nodiscard]] float db_block_bottom(D2D1_SIZE_F size) {
+  return maintenance_divider_top(size) - 14.0F;
+}
+
+[[nodiscard]] D2D1_RECT_F grid_rect(D2D1_SIZE_F size) {
+  const D2D1_RECT_F content = content_rect(size);
+  return D2D1::RectF(content.left + 26.0F, db_browser_top(size), content.right - 26.0F,
+                     std::max(db_browser_top(size) + 1.0F, db_block_bottom(size)));
+}
+
+/// Table list on the database page, left of the grid.
+[[nodiscard]] D2D1_RECT_F table_list_rect(D2D1_SIZE_F size) {
+  const D2D1_RECT_F content = content_rect(size);
+  return D2D1::RectF(content.left + 26.0F, db_browser_top(size), content.left + 216.0F,
+                     std::max(db_browser_top(size) + 1.0F, db_block_bottom(size)));
+}
+
+/// Scrollable band of the table list, below the `TABLES` caption and the insert
+/// button. Rows are clipped to it and the wheel scrolls inside it.
+[[nodiscard]] D2D1_RECT_F table_rows_view_rect(D2D1_SIZE_F size) {
+  const D2D1_RECT_F list = table_list_rect(size);
+  return D2D1::RectF(list.left + 6.0F, list.top + 38.0F, list.right - 14.0F,
+                     std::max(list.top + 39.0F, list.bottom - 6.0F));
+}
+
+/// Row of one table in the list, already in screen space and offset by the list
+/// scroll. Drawing and hit-testing share this one function so a row cannot be
+/// painted somewhere it cannot be clicked. The list scrolls because the tables
+/// outnumber the rows that fit at the smallest window.
+[[nodiscard]] D2D1_RECT_F table_row_rect(const App& app, D2D1_SIZE_F size,
+                                         std::size_t index) {
+  const D2D1_RECT_F list = table_list_rect(size);
+  const float top = list.top + 42.0F - app.table_vscroll +
+                    static_cast<float>(index) * 28.0F;
+  return D2D1::RectF(list.left + 8.0F, top, list.right - 16.0F, top + 26.0F);
+}
+
+/// How far the table list can scroll for `count` tables, never below zero.
+[[nodiscard]] float table_scroll_limit(D2D1_SIZE_F size, std::size_t count) {
+  const D2D1_RECT_F view = table_rows_view_rect(size);
+  const float height = std::max(0.0F, view.bottom - (table_list_rect(size).top + 42.0F));
+  return std::max(0.0F, static_cast<float>(count) * 28.0F + 28.0F - height);
+}
+
+/// `Add row` / `Insert row`, on the header line of the table list. It belongs to
+/// the selected table, so it lives with the list rather than over the grid where
+/// it would cover a column header.
+[[nodiscard]] D2D1_RECT_F insert_button_rect(D2D1_SIZE_F size) {
+  const D2D1_RECT_F list = table_list_rect(size);
+  const float right = list.right - 8.0F;
+  const float top = list.top + 10.0F;
+  return D2D1::RectF(right - 104.0F, top, right, top + 22.0F);
+}
+
+/// Grid area right of the table list.
+[[nodiscard]] D2D1_RECT_F grid_area(D2D1_SIZE_F size) {
+  const D2D1_RECT_F list = table_list_rect(size);
+  const D2D1_RECT_F grid = grid_rect(size);
+  return D2D1::RectF(list.right + 16.0F, grid.top, grid.right, grid.bottom);
+}
+
+// ---------------------------------------------------------------------------
+// Scroll bars: drawn thumbs, wheel and drag
+// ---------------------------------------------------------------------------
+
+/// Width of a scroll bar's track. Narrow enough not to eat a cell, wide enough to
+/// grab with the pointer.
+constexpr float kScrollbarWidth = 6.0F;
+/// Shortest thumb, so a very long table keeps a visible handle rather than a dot.
+constexpr float kScrollbarMinThumb = 24.0F;
+
+/// Track of the table list's scroll bar, on the right edge of its band.
+[[nodiscard]] D2D1_RECT_F table_scrollbar_rect(D2D1_SIZE_F size) {
+  const D2D1_RECT_F view = table_rows_view_rect(size);
+  return D2D1::RectF(view.right + 2.0F, view.top, view.right + 2.0F + kScrollbarWidth,
+                     view.bottom);
+}
+
+/// Track of the grid's scroll bar, below the header band and inside the card.
+[[nodiscard]] D2D1_RECT_F grid_scrollbar_rect(D2D1_SIZE_F size) {
+  const D2D1_RECT_F area = grid_area(size);
+  return D2D1::RectF(area.right - kScrollbarWidth - 4.0F, area.top + kGridHeaderHeight,
+                     area.right - 4.0F, std::max(area.top + kGridHeaderHeight + 1.0F,
+                                                 area.bottom - 4.0F));
+}
+
+/// How far the grid can scroll: its rows minus the rows that fit below the header.
+/// Zero when the table fits, which is when the scroll bar is not drawn.
+[[nodiscard]] float grid_vscroll_limit(const App& app, D2D1_SIZE_F size) {
+  const D2D1_RECT_F area = grid_area(size);
+  const float visible = std::max(0.0F, area.bottom - area.top - kGridHeaderHeight);
+  const float total = static_cast<float>(app.table.rows.size()) * kGridRowHeight;
+  return std::max(0.0F, total - visible);
+}
+
+/// Thumb height for a track: proportional to the visible fraction, never shorter
+/// than `kScrollbarMinThumb`, and never longer than the track.
+[[nodiscard]] float scrollbar_thumb_height(const D2D1_RECT_F& track, float limit) {
+  const float length = std::max(0.0F, track.bottom - track.top);
+  if (limit <= 0.0F) {
+    return length;
+  }
+  return std::clamp(length * length / (length + limit), std::min(kScrollbarMinThumb, length),
+                    length);
+}
+
+/// Thumb rectangle for `offset` within `0..limit`.
+[[nodiscard]] D2D1_RECT_F scrollbar_thumb_rect(const D2D1_RECT_F& track, float offset,
+                                               float limit) {
+  const float length = std::max(0.0F, track.bottom - track.top);
+  const float height = scrollbar_thumb_height(track, limit);
+  const float travel = std::max(0.0F, length - height);
+  const float position =
+      limit <= 0.0F ? 0.0F : travel * std::clamp(offset, 0.0F, limit) / limit;
+  return D2D1::RectF(track.left, track.top + position, track.right,
+                     track.top + position + height);
+}
+
+/// Scroll offset that puts the thumb under `pointer_y`. A press centres the thumb
+/// on the pointer, which makes the track behave like a native one.
+[[nodiscard]] float scrollbar_offset_for_pointer(const D2D1_RECT_F& track, float pointer_y,
+                                                 float limit) {
+  if (limit <= 0.0F) {
+    return 0.0F;
+  }
+  const float length = std::max(0.0F, track.bottom - track.top);
+  const float height = scrollbar_thumb_height(track, limit);
+  const float travel = std::max(0.0F, length - height);
+  if (travel <= 0.0F) {
+    return 0.0F;
+  }
+  const float position = std::clamp(pointer_y - track.top - height / 2.0F, 0.0F, travel);
+  return limit * position / travel;
+}
+
+// ---------------------------------------------------------------------------
+// Direct2D resources
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] bool make_format(IDWriteFactory* dwrite, const wchar_t* family, float size,
+                               DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT alignment,
+                               ComPtr<IDWriteTextFormat>& format) {
+  const HRESULT created = dwrite->CreateTextFormat(family, nullptr, weight,
+                                                   DWRITE_FONT_STYLE_NORMAL,
+                                                   DWRITE_FONT_STRETCH_NORMAL, size, L"en-us",
+                                                   format.GetAddressOf());
+  if (FAILED(created)) {
+    return false;
+  }
+  format->SetTextAlignment(alignment);
+  format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+  DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+  ComPtr<IDWriteInlineObject> sign;
+  if (SUCCEEDED(dwrite->CreateEllipsisTrimmingSign(format.Get(), sign.GetAddressOf()))) {
+    format->SetTrimming(&trimming, sign.Get());
+  }
+  return true;
+}
+
+[[nodiscard]] bool create_independent_resources(App& app) {
+  if (!app.d2d) {
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, app.d2d.GetAddressOf()))) {
+      return false;
+    }
+  }
+  if (!app.dwrite) {
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                   reinterpret_cast<IUnknown**>(app.dwrite.GetAddressOf())))) {
+      return false;
+    }
+  }
+  if (app.fmt_field) {
+    return true;
+  }
+
+  IDWriteFactory* factory = app.dwrite.Get();
+  const bool formats =
+      make_format(factory, L"Segoe UI", 19.0F, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                  DWRITE_TEXT_ALIGNMENT_LEADING, app.fmt_title) &&
+      make_format(factory, L"Segoe UI", 11.5F, DWRITE_FONT_WEIGHT_NORMAL,
+                  DWRITE_TEXT_ALIGNMENT_LEADING, app.fmt_subtitle) &&
+      make_format(factory, L"Segoe UI", 10.0F, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                  DWRITE_TEXT_ALIGNMENT_LEADING, app.fmt_label) &&
+      make_format(factory, L"Consolas", 11.5F, DWRITE_FONT_WEIGHT_NORMAL,
+                  DWRITE_TEXT_ALIGNMENT_LEADING, app.fmt_field) &&
+      make_format(factory, L"Segoe UI", 11.5F, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                  DWRITE_TEXT_ALIGNMENT_CENTER, app.fmt_button) &&
+      make_format(factory, L"Segoe UI", 11.5F, DWRITE_FONT_WEIGHT_NORMAL,
+                  DWRITE_TEXT_ALIGNMENT_LEADING, app.fmt_nav) &&
+      make_format(factory, L"Consolas", 10.5F, DWRITE_FONT_WEIGHT_NORMAL,
+                  DWRITE_TEXT_ALIGNMENT_LEADING, app.fmt_grid) &&
+      make_format(factory, L"Segoe UI", 10.0F, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                  DWRITE_TEXT_ALIGNMENT_LEADING, app.fmt_grid_head) &&
+      make_format(factory, L"Segoe UI", 10.5F, DWRITE_FONT_WEIGHT_NORMAL,
+                  DWRITE_TEXT_ALIGNMENT_LEADING, app.fmt_status);
+  return formats;
+}
+
+void discard_device_resources(App& app) {
+  app.solid.Reset();
+  app.target.Reset();
+}
+
+[[nodiscard]] bool create_device_resources(App& app) {
+  if (!create_independent_resources(app)) {
+    return false;
+  }
+  if (!app.target) {
+    RECT bounds{};
+    GetClientRect(app.window, &bounds);
+    const auto width = static_cast<UINT32>(std::max<LONG>(1, bounds.right - bounds.left));
+    const auto height = static_cast<UINT32>(std::max<LONG>(1, bounds.bottom - bounds.top));
+    const D2D1_RENDER_TARGET_PROPERTIES properties = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_UNKNOWN),
+        static_cast<float>(app.dpi), static_cast<float>(app.dpi));
+    if (FAILED(app.d2d->CreateHwndRenderTarget(
+            properties, D2D1::HwndRenderTargetProperties(app.window, D2D1::SizeU(width, height)),
+            app.target.GetAddressOf()))) {
+      return false;
+    }
+    app.target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+  }
+  if (!app.solid) {
+    if (FAILED(app.target->CreateSolidColorBrush(rgb(palette::text), app.solid.GetAddressOf()))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// State actions
+// ---------------------------------------------------------------------------
+
+void set_status(App& app, bool warning, std::string text) {
+  app.status = std::move(text);
+  app.status_warning = warning;
+}
+
+/// Edits the form without marking the file dirty: `saved` is the file's content,
+/// and the footer compares against it.
+void mark_edited(App& app) {
+  app.error_field = Field::count;
+}
+
+/// Reloads the configuration from disk, discarding unsaved edits. A rejected
+/// document leaves the form as it was, so a bad file cannot erase what the
+/// operator typed.
+void reload_config(App& app) {
+  try {
+    const auto configuration =
+        replace::common::config::load_config(app.options.config_path);
+    app.form = ConfigForm::from_config(configuration);
+    app.saved = app.form;
+    set_status(app, false,
+               "Loaded " + app.options.config_path.string() + ".");
+  } catch (const replace::common::config::ConfigError& error) {
+    set_status(app, true, std::string("Cannot load: ") + error.what());
+    return;
+  }
+  app.scroll = 0.0F;
+  app.focused = Field::count;
+  app.error_field = Field::count;
+}
+
+void save_config(App& app) {
+  const std::optional<FormError> problem = app.form.validate();
+  if (problem.has_value()) {
+    app.error_field = problem->field;
+    app.focused = problem->field;
+    set_status(app, true, problem->message);
+    return;
+  }
+  std::string error;
+  if (!replace::editor::write_config_file(app.form.to_config(), app.options.config_path,
+                                          error)) {
+    set_status(app, true, error);
+    return;
+  }
+  app.saved = app.form;
+  app.error_field = Field::count;
+  set_status(app, false, "Saved " + app.options.config_path.string() + ".");
+}
+
+[[nodiscard]] bool form_dirty(const App& app) { return !app.form.same_as(app.saved); }
+
+/// Loads one table into `app.table`. Any row the operator was adding or editing is
+/// dropped with it: the two belong to the table that was open before.
+void load_table(App& app, int index) {
+  const std::vector<std::string> tables = replace::editor::certification_tables();
+  if (index < 0 || static_cast<std::size_t>(index) >= tables.size()) {
+    return;
+  }
+  app.selected_table = index;
+  app.table = TableView{};
+  app.table.name = tables[static_cast<std::size_t>(index)];
+  app.grid_scroll = 0.0F;
+  app.grid_vscroll = 0.0F;
+  app.table_vscroll = 0.0F;
+  app.pending_row = -1;
+  cancel_cell_edit(app);
+
+  if (!app.database || !app.database->is_open()) {
+    set_status(app, true, "Not connected. Press Connect first.");
+    return;
+  }
+
+  try {
+    auto rows = app.database->query("SELECT TOP 200 * FROM " + app.table.name);
+    const std::size_t columns = rows->column_count();
+    for (std::size_t column = 0; column < columns; ++column) {
+      app.table.columns.emplace_back(rows->column_name(column));
+    }
+    while (rows->next()) {
+      std::vector<std::string> row;
+      row.reserve(columns);
+      for (std::size_t column = 0; column < columns; ++column) {
+        // `NULL` is spelled out rather than left blank so an empty string and a
+        // missing value stay distinguishable, which matters for certifier ids.
+        row.emplace_back(rows->is_null(column) ? std::string("NULL")
+                                               : std::string(rows->text(column)));
+      }
+      app.table.rows.push_back(std::move(row));
+    }
+    set_status(app, false, app.table.name + ": " + std::to_string(app.table.rows.size()) +
+                               " row(s), up to 200.");
+  } catch (const replace::common::db::OdbcError& error) {
+    set_status(app, true, "Query failed: " + std::string(error.what()));
+  }
+}
+
+/// Trims spaces around a database-page input.
+[[nodiscard]] std::string trim_input(std::string_view text) {
+  constexpr std::string_view kSpace = " \t\r\n";
+  const std::size_t first = text.find_first_not_of(kSpace);
+  if (first == std::string_view::npos) {
+    return {};
+  }
+  const std::size_t last = text.find_last_not_of(kSpace);
+  return std::string(text.substr(first, last - first + 1));
+}
+
+/// The .NET-spelled connection string the four database-page inputs describe.
+/// `Integrated Security` is only added when no user is given, so an explicit
+/// credential pair always wins over the Windows account.
+[[nodiscard]] std::string database_connection_string(const App& app) {
+  std::string text = "Data Source=" + trim_input(app.db_instance) + ";Initial Catalog=" +
+                     trim_input(app.db_database);
+  const std::string user = trim_input(app.db_user);
+  if (user.empty()) {
+    text += ";Integrated Security=True";
+  } else {
+    text += ";User ID=" + user + ";Password=" + app.db_password;
+  }
+  return text;
+}
+
+/// True when the database page has enough information to attempt a connection.
+[[nodiscard]] bool database_inputs_complete(const App& app) {
+  return !trim_input(app.db_instance).empty() && !trim_input(app.db_database).empty();
+}
+
+/// Fills the connection inputs from the certification connection string, so the
+/// page starts on the server the server itself uses instead of blank.
+void seed_database_inputs(App& app) {
+  const auto& entries =
+      replace::common::db::map_connection_string(app.form.certification_connection_string).entries;
+  for (const auto& entry : entries) {
+    if (entry.key == "SERVER") {
+      app.db_instance = entry.value;
+    } else if (entry.key == "DATABASE") {
+      app.db_database = entry.value;
+    } else if (entry.key == "UID") {
+      app.db_user = entry.value;
+    } else if (entry.key == "PWD") {
+      app.db_password = entry.value;
+    }
+  }
+  app.database_ready = database_inputs_complete(app);
+}
+
+/// Closes the connection and returns the page to its "not connected" state.
+void disconnect_database(App& app) {
+  app.database.reset();
+  app.connected = false;
+  app.table = TableView{};
+  app.selected_table = -1;
+  app.grid_scroll = 0.0F;
+  app.grid_row = -1;
+  app.grid_column = -1;
+  app.grid_edit.clear();
+  app.pending_row = -1;
+  app.database_note = "Not connected.";
+  set_status(app, false, "Disconnected.");
+}
+
+/// Which grid cell is under the pointer. Returns false outside the row area, in
+/// the header band, or past the last column.
+[[nodiscard]] bool cell_at(const App& app, D2D1_SIZE_F size, D2D1_POINT_2F cursor,
+                           int& row, int& column) {
+  const D2D1_RECT_F area = grid_area(size);
+  const float rows_top = area.top + kGridHeaderHeight;
+  if (cursor.y < rows_top || cursor.y > area.bottom || cursor.x < area.left ||
+      cursor.x > area.right) {
+    return false;
+  }
+  const int index =
+      static_cast<int>((cursor.y - rows_top + app.grid_vscroll) / kGridRowHeight);
+  if (index < 0 || static_cast<std::size_t>(index) >= app.table.rows.size()) {
+    return false;
+  }
+
+  const std::vector<float> widths = grid_column_widths(app);
+  float x = area.left + 8.0F - app.grid_scroll;
+  for (std::size_t candidate = 0; candidate < widths.size(); ++candidate) {
+    if (cursor.x >= x && cursor.x < x + widths[candidate]) {
+      if (candidate >= app.table.rows[static_cast<std::size_t>(index)].size()) {
+        return false;
+      }
+      row = index;
+      column = static_cast<int>(candidate);
+      return true;
+    }
+    x += widths[candidate];
+  }
+  return false;
+}
+
+/// Starts editing the cell under the pointer, unless the column is a key column:
+/// a primary key is not editable, because rewriting one would orphan every row
+/// that references it.
+void begin_cell_edit(App& app, int row, int column) {
+  const auto& columns = app.table.columns;
+  if (column < 0 || static_cast<std::size_t>(column) >= columns.size()) {
+    return;
+  }
+  const auto spec = replace::editor::table_spec(app.table.name);
+  // A key of the row being added is editable: an insert is allowed to state it,
+  // and a table without an identity column needs it. Only a *loaded* row keeps
+  // its key read-only, because changing it would orphan the rows that point at it.
+  const bool pending = row == app.pending_row;
+  if (!pending &&
+      std::find(spec.key_columns.begin(), spec.key_columns.end(),
+                columns[static_cast<std::size_t>(column)]) != spec.key_columns.end()) {
+    set_status(app, false,
+               spec.key_columns.size() > 1
+                   ? "Key columns are read-only; edit any other cell."
+                   : "The " + columns[static_cast<std::size_t>(column)] +
+                         " key is read-only; edit any other cell.");
+    return;
+  }
+
+  app.grid_row = row;
+  app.grid_column = column;
+  app.grid_edit = widen_utf8(app.table.rows[static_cast<std::size_t>(row)]
+                                        [static_cast<std::size_t>(column)]);
+  // A cell that reads `NULL` starts empty: typing a value replaces the sentinel
+  // rather than appending to it.
+  if (replace::editor::is_null_text(narrow_utf8(app.grid_edit))) {
+    app.grid_edit.clear();
+  }
+  app.grid_caret = app.grid_edit.size();
+}
+
+void cancel_cell_edit(App& app) {
+  app.grid_row = -1;
+  app.grid_column = -1;
+  app.grid_edit.clear();
+  app.grid_caret = 0;
+}
+
+/// Values of the row being edited that identify it, in key order.
+[[nodiscard]] std::vector<std::string> row_key_values(const App& app, int row) {
+  const auto spec = replace::editor::table_spec(app.table.name);
+  std::vector<std::string> values;
+  if (row < 0 || static_cast<std::size_t>(row) >= app.table.rows.size()) {
+    return values;
+  }
+  const auto& loaded = app.table.rows[static_cast<std::size_t>(row)];
+  for (const std::string& key : spec.key_columns) {
+    const auto found = std::find(app.table.columns.begin(), app.table.columns.end(), key);
+    if (found == app.table.columns.end()) {
+      return {};
+    }
+    const auto index = static_cast<std::size_t>(found - app.table.columns.begin());
+    if (index >= loaded.size()) {
+      return {};
+    }
+    values.push_back(loaded[index]);
+  }
+  return values;
+}
+
+/// Asks before writing. A certification table drives a live server, so every write
+/// is confirmed rather than applied on a stray double click.
+[[nodiscard]] bool confirm_write(HWND window, const std::string& description) {
+  const std::wstring message = widen_utf8(description);
+  const std::wstring title = L"Write to the certification database?";
+  return MessageBoxW(window, message.c_str(), title.c_str(),
+                     MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK;
+}
+
+/// Commits the cell being edited. The draft is written through the parameterised
+/// path, and every attempt is logged with the old and the new value so a change
+/// can be traced afterwards.
+void commit_cell_edit(App& app) {
+  if (app.grid_row < 0 || app.grid_column < 0 || !app.database) {
+    cancel_cell_edit(app);
+    return;
+  }
+  const auto& columns = app.table.columns;
+  const auto row = static_cast<std::size_t>(app.grid_row);
+  const auto column = static_cast<std::size_t>(app.grid_column);
+  if (row >= app.table.rows.size() || column >= columns.size()) {
+    cancel_cell_edit(app);
+    return;
+  }
+
+  // A cell of the row being added is local only: nothing is written until
+  // `Insert row`, so the draft goes back into the row and the edit closes.
+  if (app.grid_row == app.pending_row) {
+    app.table.rows[row][column] = narrow_utf8(app.grid_edit);
+    cancel_cell_edit(app);
+    return;
+  }
+
+  const std::string loaded = app.table.rows[row][column];
+  const std::string draft = narrow_utf8(app.grid_edit);
+  // An emptied cell becomes SQL NULL rather than the four characters `NULL`.
+  const std::string written = draft.empty() ? std::string("NULL") : draft;
+  if (written == loaded) {
+    cancel_cell_edit(app);
+    set_status(app, false, "No change.");
+    return;
+  }
+
+  const std::string description =
+      "Set " + app.table.name + "." + columns[column] + "\n\nfrom: " + loaded +
+      "\nto:   " + written + "\n\nThis writes to the live certification database.";
+  if (!confirm_write(app.window, description)) {
+    cancel_cell_edit(app);
+    set_status(app, false, "Write cancelled.");
+    return;
+  }
+
+  replace::editor::CellWriteRequest request;
+  request.spec = replace::editor::table_spec(app.table.name);
+  request.columns = columns;
+  request.row = app.table.rows[row];
+  request.column_index = column;
+  request.loaded_value = loaded;
+  request.new_value = written;
+  request.key_values = row_key_values(app, app.grid_row);
+
+  const replace::editor::CellWriteReport report =
+      replace::editor::write_cell(*app.database, request);
+  if (report.outcome != replace::editor::WriteOutcome::written) {
+    set_status(app, true, report.message);
+    // A rejected write keeps the draft so the operator can adjust it; only a
+    // successful one closes the editor.
+    return;
+  }
+
+  app.table.rows[row][column] = written;
+  cancel_cell_edit(app);
+  set_status(app, false, "Updated " + app.table.name + "." + columns[column] + ": '" +
+                             loaded + "' -> '" + written + "'.");
+}
+
+/// Reads a decimal input. Returns -1 for anything that is not a plain
+/// non-negative number, so an empty box cannot silently become zero.
+[[nodiscard]] int parse_count(std::string_view text) {
+  const std::string trimmed = trim_input(text);
+  if (trimmed.empty() || trimmed.size() > 5) {
+    return -1;
+  }
+  int value = 0;
+  for (const char character : trimmed) {
+    if (character < '0' || character > '9') {
+      return -1;
+    }
+    value = value * 10 + (character - '0');
+    if (value > 32767) {
+      return -1;
+    }
+  }
+  return value;
+}
+
+/// Throws away the row being added. Nothing was written, so this is only a local
+/// drop, which is what Escape and a table switch both do.
+void discard_pending_row(App& app) {
+  if (app.pending_row < 0) {
+    return;
+  }
+  const auto index = static_cast<std::size_t>(app.pending_row);
+  if (index < app.table.rows.size()) {
+    app.table.rows.erase(app.table.rows.begin() + static_cast<std::ptrdiff_t>(index));
+  }
+  app.pending_row = -1;
+  cancel_cell_edit(app);
+  set_status(app, false, "The new row was discarded.");
+}
+
+/// Starts a new row. It is appended to the loaded table and edited locally, so a
+/// half-filled row is never sent; `Insert row` is what writes it.
+void add_pending_row(App& app) {
+  if (!app.connected || app.table.columns.empty()) {
+    set_status(app, true, "Choose a table before adding a row.");
+    return;
+  }
+  if (app.pending_row >= 0) {
+    set_status(app, false, "The new row is already open: fill it in, then press Insert row.");
+    return;
+  }
+  app.table.rows.emplace_back(app.table.columns.size(), std::string{});
+  app.pending_row = static_cast<int>(app.table.rows.size()) - 1;
+  cancel_cell_edit(app);
+  // Scroll the new row into view: it is appended at the bottom of the table.
+  const D2D1_RECT_F area = grid_area(client_size(app));
+  const float rows =
+      static_cast<float>(app.table.rows.size()) * kGridRowHeight;
+  const float visible = std::max(0.0F, area.bottom - area.top - kGridHeaderHeight);
+  app.grid_vscroll = std::max(0.0F, rows - visible);
+  set_status(app, false,
+             "New row: fill in the cells you want, then press Insert row. Empty cells are "
+             "left out of the INSERT, so identity and default values apply.");
+}
+
+/// Sends the row being added. Only the cells the operator filled in are named, so
+/// an identity column or a column with a default is left to the database.
+void insert_pending_row(App& app) {
+  if (app.pending_row < 0) {
+    return;
+  }
+  if (app.grid_row == app.pending_row) {
+    commit_cell_edit(app);
+  }
+  const auto index = static_cast<std::size_t>(app.pending_row);
+  if (!app.database || index >= app.table.rows.size()) {
+    app.pending_row = -1;
+    set_status(app, true, "Not connected. Press Connect first.");
+    return;
+  }
+
+  replace::editor::InsertRequest request;
+  request.spec = replace::editor::table_spec(app.table.name);
+  for (std::size_t column = 0; column < app.table.columns.size(); ++column) {
+    const std::string& value = app.table.rows[index][column];
+    // An empty cell and a cell reading NULL both mean "leave this column to the
+    // database", which is how an identity or defaulted column is filled in.
+    if (value.empty() || replace::editor::is_null_text(value)) {
+      continue;
+    }
+    request.columns.push_back(app.table.columns[column]);
+    request.values.push_back(value);
+  }
+  if (request.columns.empty()) {
+    set_status(app, true, "Fill in at least one cell of the new row first.");
+    return;
+  }
+
+  std::string description = "Add a row to " + app.table.name + "?\n";
+  for (std::size_t column = 0; column < request.columns.size(); ++column) {
+    description += "\n  " + request.columns[column] + " = " + request.values[column];
+  }
+  description +=
+      "\n\nCells left empty or reading NULL are not included, so identity and default "
+      "values apply.\nThis writes to the live certification database.";
+  if (!confirm_write(app.window, description)) {
+    set_status(app, false, "Insert cancelled.");
+    return;
+  }
+
+  const replace::editor::InsertReport report =
+      replace::editor::insert_row(*app.database, request);
+  if (!report.ok) {
+    // The draft row is kept so the operator can fix what the server rejected.
+    set_status(app, true, report.message);
+    return;
+  }
+
+  const int selected = app.selected_table;
+  app.pending_row = -1;
+  load_table(app, selected);
+  set_status(app, false, "Added a row to " + app.table.name + ": " +
+                             std::to_string(app.table.rows.size()) + " row(s).");
+}
+
+/// Runs one shard-maintenance procedure. The values are validated here and again
+/// in `run_maintenance`, and the write is confirmed like any other.
+void run_maintenance_action(App& app, replace::editor::MaintenanceAction action) {
+  if (!app.database || !app.connected) {
+    set_status(app, true, "Connect to the certification database first.");
+    return;
+  }
+
+  replace::editor::MaintenanceRequest request;
+  request.action = action;
+  std::string description;
+  switch (action) {
+    case replace::editor::MaintenanceAction::agent_count: {
+      const int count = parse_count(app.maint_agent_count);
+      if (count < 1 || count > 8) {
+        set_status(app, true, "Agent count must be a whole number between 1 and 8.");
+        return;
+      }
+      request.agent_count = count;
+      description = "_UpdateAgentCount @count = " + std::to_string(count);
+      break;
+    }
+    case replace::editor::MaintenanceAction::shard_max_user: {
+      const int id = parse_count(app.maint_shard_id);
+      const int max_user = parse_count(app.maint_max_user);
+      if (id < 0) {
+        set_status(app, true, "Enter the shard id as a whole number.");
+        return;
+      }
+      if (max_user < 1) {
+        set_status(app, true, "Enter the max users as a whole number.");
+        return;
+      }
+      request.shard_id = id;
+      request.max_user = max_user;
+      description = "_UpdateShardMaxUser @nID = " + std::to_string(id) +
+                    ", @nMaxUser = " + std::to_string(max_user);
+      break;
+    }
+    case replace::editor::MaintenanceAction::shard_name: {
+      const int id = parse_count(app.maint_shard_id);
+      const std::string name = trim_input(app.maint_shard_name);
+      if (id < 0) {
+        set_status(app, true, "Enter the shard id as a whole number.");
+        return;
+      }
+      if (name.empty()) {
+        set_status(app, true, "Enter the new shard name.");
+        return;
+      }
+      request.shard_id = id;
+      request.shard_name = name;
+      description = "_UpdateShardName @nID = " + std::to_string(id) + ", @szName = '" + name + "'";
+      break;
+    }
+  }
+
+  if (!confirm_write(app.window, description +
+                                        "\n\nThis runs against " +
+                                        trim_input(app.db_database) +
+                                        ", the live certification database.")) {
+    set_status(app, false, "Maintenance cancelled.");
+    return;
+  }
+
+  const replace::editor::MaintenanceReport report =
+      replace::editor::run_maintenance(*app.database, request);
+  if (!report.ok) {
+    set_status(app, true, report.message);
+    return;
+  }
+  // The procedures change shard rows, so an open copy of one is re-read rather
+  // than left showing the values from before the call.
+  if (app.selected_table >= 0) {
+    load_table(app, app.selected_table);
+  }
+  set_status(app, false, description + " ran.");
+}
+
+/// Opens the certification database from the database page's own inputs, so the
+/// page can browse another server without editing and saving the file first.
+void connect_database(App& app) {
+  if (!database_inputs_complete(app)) {
+    app.database_ready = false;
+    app.database_note = "Enter the instance and the database first.";
+    set_status(app, true, app.database_note);
+    return;
+  }
+
+  app.database.reset();
+  app.connected = false;
+  auto database = std::make_unique<replace::common::db::OdbcConnection>();
+  try {
+    replace::editor::open_browse_connection(*database, database_connection_string(app),
+                                             app.form.odbc_driver);
+  } catch (const replace::common::db::OdbcError& error) {
+    app.database_note = std::string("Connection failed: ") + error.what();
+    set_status(app, true, app.database_note);
+    return;
+  } catch (const std::exception& error) {
+    app.database_note = std::string("Connection failed: ") + error.what();
+    set_status(app, true, app.database_note);
+    return;
+  }
+
+  app.database_note = "Catalog " + trim_input(app.db_database) + ".";
+  app.database = std::move(database);
+  app.connected = true;
+  app.database_ready = true;
+  // The confirmation is exactly what the operator asked to see, and it is green
+  // because `status_warning == false` is the success colour.
+  set_status(app, false, "Connected to database successfully. " + app.database_note);
+  app.selected_table = -1;
+  app.table = TableView{};
+}
+
+/// Toggles the connection: the header button reads `Connect` while closed and
+/// `Disconnect` while open, so one button cannot disagree with the state.
+void toggle_database(App& app) {
+  if (app.connected) {
+    disconnect_database(app);
+    return;
+  }
+  connect_database(app);
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+void draw_sidebar(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
+  app.solid->SetColor(rgb(palette::sidebar));
+  target.FillRectangle(D2D1::RectF(0.0F, 0.0F, kSidebarWidth, size.height), app.solid.Get());
+  app.solid->SetColor(rgb(palette::border));
+  target.FillRectangle(D2D1::RectF(kSidebarWidth - 1.0F, 0.0F, kSidebarWidth, size.height),
+                       app.solid.Get());
+
+  // Wordmark and version.
+  app.solid->SetColor(rgb(palette::text));
+  draw_text(target, L"GenZCert", app.fmt_title.Get(),
+            D2D1::RectF(16.0F, 18.0F, kSidebarWidth - 16.0F, 44.0F), app.solid.Get());
+  app.solid->SetColor(rgb(palette::faint));
+  draw_text(target, widen_utf8(app.options.version), app.fmt_status.Get(),
+            D2D1::RectF(16.0F, 44.0F, kSidebarWidth - 16.0F, 58.0F), app.solid.Get());
+
+  constexpr std::array<const wchar_t*, 2> kPages{L"Configuration", L"Database"};
+  for (std::size_t index = 0; index < kPages.size(); ++index) {
+    const D2D1_RECT_F box = nav_rect(index);
+    const bool active = static_cast<std::size_t>(app.page) == index;
+    const bool hot = app.hot_nav == static_cast<int>(index);
+    if (active) {
+      app.solid->SetColor(rgb(palette::accent_soft));
+      target.FillRoundedRectangle(D2D1::RoundedRect(box, 6.0F, 6.0F), app.solid.Get());
+    } else if (hot) {
+      app.solid->SetColor(rgb(palette::border, 0.7F));
+      target.FillRoundedRectangle(D2D1::RoundedRect(box, 6.0F, 6.0F), app.solid.Get());
+    }
+    if (active) {
+      // A left rail marks the active page without a second colour.
+      app.solid->SetColor(rgb(palette::accent));
+      target.FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(box.left + 6.0F,
+                                                                box.top + 9.0F,
+                                                                box.left + 9.0F,
+                                                                box.bottom - 9.0F),
+                                                    1.5F, 1.5F),
+                                  app.solid.Get());
+    }
+    app.solid->SetColor(active ? rgb(palette::accent) : rgb(palette::text));
+    draw_text(target, kPages[index], app.fmt_nav.Get(),
+              D2D1::RectF(box.left + 18.0F, box.top, box.right - 10.0F, box.bottom),
+              app.solid.Get());
+  }
+
+  // Footer hint, kept short because the sidebar is narrow.
+  app.solid->SetColor(rgb(palette::faint));
+  draw_text(target, L"Ctrl+S saves \x00B7  Tab moves", app.fmt_subtitle.Get(),
+            D2D1::RectF(16.0F, size.height - kStatusHeight - 46.0F, kSidebarWidth - 16.0F,
+                        size.height - kStatusHeight - 20.0F),
+            app.solid.Get());
+}
+
+void draw_button(App& app, ID2D1RenderTarget& target, const D2D1_RECT_F& box,
+                 std::wstring_view label, bool primary, bool hot, bool enabled) {
+  const std::uint32_t fill = !enabled ? 0xEDEFF2
+                                      : primary ? (hot ? palette::accent_hover : palette::accent)
+                                                : (hot ? 0xF2F5F9 : palette::card);
+  app.solid->SetColor(rgb(fill));
+  target.FillRoundedRectangle(D2D1::RoundedRect(box, 6.0F, 6.0F), app.solid.Get());
+  app.solid->SetColor(primary && enabled ? rgb(palette::accent)
+                                         : rgb(enabled ? palette::border_strong : palette::border));
+  target.DrawRoundedRectangle(D2D1::RoundedRect(box, 6.0F, 6.0F), app.solid.Get(), 1.0F);
+  app.solid->SetColor(!enabled ? rgb(palette::faint)
+                               : primary ? rgb(0xFFFFFF) : rgb(palette::text));
+  const std::wstring text(label);
+  draw_text(target, text, app.fmt_button.Get(), box, app.solid.Get());
+}
+
+/// A drawn scroll bar: a faint track and a solid thumb. Nothing is drawn when the
+/// content fits, so a short table does not show a full-length bar that cannot move.
+void draw_scrollbar(App& app, ID2D1RenderTarget& target, const D2D1_RECT_F& track,
+                    float offset, float limit) {
+  if (limit <= 0.0F) {
+    return;
+  }
+  const float radius = kScrollbarWidth / 2.0F;
+  app.solid->SetColor(rgb(palette::border));
+  target.FillRoundedRectangle(D2D1::RoundedRect(track, radius, radius), app.solid.Get());
+  app.solid->SetColor(rgb(palette::muted));
+  target.FillRoundedRectangle(
+      D2D1::RoundedRect(scrollbar_thumb_rect(track, offset, limit), radius, radius),
+      app.solid.Get());
+}
+
+void draw_header(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
+  const D2D1_RECT_F content = content_rect(size);
+  const bool database_page = app.page == Page::database;
+
+  app.solid->SetColor(rgb(palette::text));
+  draw_text(target,
+            database_page ? L"Certification database" : L"Configuration",
+            app.fmt_title.Get(),
+            D2D1::RectF(content.left + 26.0F, content.top + 26.0F, content.right - 300.0F,
+                        content.top + 54.0F),
+            app.solid.Get());
+
+  const std::wstring subtitle =
+      database_page
+          ? widen_utf8(app.database_ready || app.connected
+                           ? app.database_note
+                           : std::string("Enter the instance and the database, then press "
+                                         "Connect."))
+          : widen_utf8(app.options.config_path.string());
+  app.solid->SetColor(rgb(palette::muted));
+  draw_text(target, subtitle, app.fmt_subtitle.Get(),
+            D2D1::RectF(content.left + 26.0F, content.top + 54.0F, content.right - 300.0F,
+                        content.top + 74.0F),
+            app.solid.Get());
+
+  if (database_page) {
+    const HeaderButtons buttons = header_buttons(size, false);
+    // One button, two states: `Connect` while closed, `Disconnect` while open.
+    const bool enabled = app.connected || app.database_ready;
+    draw_button(app, target, buttons.primary, app.connected ? L"Disconnect" : L"Connect",
+                true, app.connect_hot, enabled);
+    return;
+  }
+
+  const HeaderButtons buttons = header_buttons(size, true);
+  draw_button(app, target, buttons.secondary, L"Reload", false, app.reload_hot,
+              form_dirty(app));
+  draw_button(app, target, buttons.primary, L"Save", true, app.save_hot, form_dirty(app));
+}
+
+/// Horizontal offset of `prefix_length` UTF-16 units of `text`, measured in the
+/// field's font. Used for both the caret and the selection rectangle so the two
+/// cannot disagree.
+[[nodiscard]] float prefix_width(App& app, const std::wstring& text, std::size_t prefix_length,
+                                 float origin) {
+  if (prefix_length == 0 || text.empty() || app.dwrite == nullptr) {
+    return origin;
+  }
+  const std::size_t length = std::min(prefix_length, text.size());
+  ComPtr<IDWriteTextLayout> layout;
+  DWRITE_TEXT_METRICS metrics{};
+  if (FAILED(app.dwrite->CreateTextLayout(text.data(), static_cast<UINT32>(length),
+                                          app.fmt_field.Get(), 8192.0F, kBoxHeight,
+                                          layout.GetAddressOf())) ||
+      FAILED(layout->GetMetrics(&metrics))) {
+    return origin;
+  }
+  return origin + metrics.widthIncludingTrailingWhitespace;
+}
+
+void draw_field(App& app, ID2D1RenderTarget& target, Field field, const D2D1_RECT_F& box) {
+  const bool focused = app.focused == field;
+  const bool failed = app.error_field == field;
+  const bool hot = app.hot_field == field;
+
+  std::uint32_t border = palette::border_strong;
+  std::uint32_t fill = palette::card;
+  if (failed) {
+    border = palette::danger;
+  } else if (focused) {
+    border = palette::accent;
+  } else if (hot) {
+    // A light accent lift on hover. The old darker grey border read as a
+    // rendering glitch: the box changed shade the moment the pointer crossed it
+    // and looked broken rather than interactive.
+    border = palette::accent;
+    fill = palette::accent_soft;
+  }
+  app.solid->SetColor(rgb(fill));
+  target.FillRoundedRectangle(D2D1::RoundedRect(box, 5.0F, 5.0F), app.solid.Get());
+  // A focused field gets a second inset ring, the usual focus affordance.
+  if (focused) {
+    app.solid->SetColor(rgb(palette::accent, 0.22F));
+    target.DrawRoundedRectangle(D2D1::RoundedRect(
+                                    D2D1::RectF(box.left - 2.0F, box.top - 2.0F,
+                                                box.right + 2.0F, box.bottom + 2.0F),
+                                    6.5F, 6.5F),
+                                app.solid.Get(), 2.0F);
+  }
+  app.solid->SetColor(rgb(border));
+  target.DrawRoundedRectangle(D2D1::RoundedRect(box, 5.0F, 5.0F), app.solid.Get(), 1.0F);
+
+  const D2D1_RECT_F text_box =
+      D2D1::RectF(box.left + 10.0F, box.top, box.right - 10.0F, box.bottom);
+  const std::string& value = app.form.text(field);
+  const std::wstring wide = widen_utf8(value);
+
+  // Selected run: painted behind the text, which is what makes the field's
+  // contents visibly selectable instead of looking like a static label.
+  const Selection selection = focused ? selection_of(app) : Selection{};
+  if (!selection.empty()) {
+    const float begin = prefix_width(app, wide, selection.begin, text_box.left);
+    const float end = prefix_width(app, wide, selection.end, text_box.left);
+    // A selection that reaches past the last glyph still needs a visible sliver.
+    const float right = std::min(std::max(end, begin + 1.0F), box.right - 2.0F);
+    app.solid->SetColor(rgb(palette::accent, 0.28F));
+    target.FillRectangle(D2D1::RectF(std::min(begin, box.right - 2.0F), box.top + 5.0F,
+                                     right, box.bottom - 5.0F),
+                         app.solid.Get());
+  }
+
+  if (value.empty()) {
+    app.solid->SetColor(rgb(palette::faint));
+    draw_text(target, field_hint(field), app.fmt_field.Get(), text_box, app.solid.Get());
+  } else {
+    app.solid->SetColor(rgb(palette::text));
+    // Password-bearing strings are shown as typed: this is the operator's own
+    // configuration file, and hiding them would make a typo impossible to spot.
+    draw_text(target, wide, app.fmt_field.Get(), text_box, app.solid.Get());
+  }
+
+  if (focused && app.caret_on) {
+    const std::size_t position = std::min(app.caret, wide.size());
+    const float caret_x =
+        std::min(prefix_width(app, wide, position, text_box.left), text_box.right - 1.0F);
+    app.solid->SetColor(rgb(palette::accent));
+    target.FillRectangle(D2D1::RectF(caret_x, box.top + 7.0F, caret_x + 1.0F,
+                                     box.bottom - 7.0F),
+                         app.solid.Get());
+  }
+
+  if (failed) {
+    app.solid->SetColor(rgb(palette::danger));
+    draw_text(target, L"required", app.fmt_subtitle.Get(),
+              D2D1::RectF(box.right - 70.0F, box.top - kLabelHeight, box.right, box.top),
+              app.solid.Get());
+  }
+}
+
+void draw_form(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
+  const D2D1_RECT_F card = card_rect(size);
+  app.solid->SetColor(rgb(palette::card));
+  target.FillRoundedRectangle(D2D1::RoundedRect(card, 8.0F, 8.0F), app.solid.Get());
+  app.solid->SetColor(rgb(palette::border));
+  target.DrawRoundedRectangle(D2D1::RoundedRect(card, 8.0F, 8.0F), app.solid.Get(), 1.0F);
+
+  target.PushAxisAlignedClip(card, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  for (std::size_t index = 0; index < kFormRows.size(); ++index) {
+    const RowBoxes boxes = row_boxes(app, size, index);
+    if (boxes.left.bottom < card.top || boxes.label.top > card.bottom) {
+      continue;
+    }
+    if (kFormRows[index].section) {
+      app.solid->SetColor(rgb(palette::border));
+      const float y = boxes.label.top - kSectionGap * 0.5F;
+      target.FillRectangle(D2D1::RectF(boxes.label.left, y, boxes.label.right, y + 1.0F),
+                           app.solid.Get());
+    }
+    app.solid->SetColor(rgb(palette::muted));
+    draw_text(target, field_label(kFormRows[index].left), app.fmt_label.Get(), boxes.label,
+              app.solid.Get());
+    draw_field(app, target, kFormRows[index].left, boxes.left);
+    if (kFormRows[index].right != Field::count) {
+      draw_text(target, field_label(kFormRows[index].right), app.fmt_label.Get(),
+                D2D1::RectF(boxes.right.left, boxes.label.top, boxes.right.right,
+                            boxes.label.bottom),
+                app.solid.Get());
+      draw_field(app, target, kFormRows[index].right, boxes.right);
+    }
+  }
+
+  // An empty form explains itself rather than looking broken.
+  if (app.form.certification_connection_string.empty() &&
+      app.form.billing_connection_string.empty()) {
+    app.solid->SetColor(rgb(palette::faint));
+    draw_text(target, L"Fill in both connection strings, then Save.",
+              app.fmt_status.Get(),
+              D2D1::RectF(card.left + kPadding, card.bottom - 30.0F, card.right - kPadding,
+                          card.bottom - 12.0F),
+              app.solid.Get());
+  }
+  target.PopAxisAlignedClip();
+}
+
+/// Column widths from the widest cell, capped so one long value cannot push every
+/// other column off screen. Shared by drawing and by wheel scrolling.
+[[nodiscard]] std::vector<float> grid_column_widths(const App& app) {
+  const std::size_t columns = app.table.columns.size();
+  std::vector<float> widths(columns, 90.0F);
+  if (app.dwrite == nullptr) {
+    return widths;
+  }
+  const auto measure = [&app](const std::wstring& text, IDWriteTextFormat* format) {
+    ComPtr<IDWriteTextLayout> layout;
+    DWRITE_TEXT_METRICS metrics{};
+    if (text.empty() ||
+        FAILED(app.dwrite->CreateTextLayout(text.data(), static_cast<UINT32>(text.size()),
+                                            format, 4096.0F, 40.0F, layout.GetAddressOf())) ||
+        FAILED(layout->GetMetrics(&metrics))) {
+      return 0.0F;
+    }
+    return metrics.width;
+  };
+  for (std::size_t column = 0; column < columns; ++column) {
+    widths[column] = std::clamp(measure(widen_utf8(app.table.columns[column]),
+                                        app.fmt_grid_head.Get()) +
+                                    24.0F,
+                                90.0F, 280.0F);
+  }
+  for (const std::vector<std::string>& row : app.table.rows) {
+    for (std::size_t column = 0; column < columns && column < row.size(); ++column) {
+      widths[column] = std::clamp(std::max(widths[column],
+                                           measure(widen_utf8(row[column]),
+                                                   app.fmt_grid.Get()) +
+                                               24.0F),
+                                  90.0F, 280.0F);
+    }
+  }
+  return widths;
+}
+
+/// Label of a database-page input.
+[[nodiscard]] const wchar_t* db_field_label(int index) {
+  switch (static_cast<DbField>(index)) {
+    case DbField::instance:
+      return L"Instance";
+    case DbField::database:
+      return L"Database";
+    case DbField::user:
+      return L"User (blank = Windows account)";
+    case DbField::password:
+      return L"Password";
+    case DbField::agent_count:
+      return L"Agent count (1-8)";
+    case DbField::shard_id:
+      return L"Shard id for both shard actions";
+    case DbField::max_user:
+      return L"Shard max users (1-32767)";
+    case DbField::shard_name:
+      return L"Shard name (up to 32 characters)";
+    case DbField::count:
+      break;
+  }
+  return L"";
+}
+
+[[nodiscard]] const std::string& db_field_text(const App& app, int index) {
+  switch (static_cast<DbField>(index)) {
+    case DbField::instance:
+      return app.db_instance;
+    case DbField::database:
+      return app.db_database;
+    case DbField::user:
+      return app.db_user;
+    case DbField::password:
+      return app.db_password;
+    case DbField::agent_count:
+      return app.maint_agent_count;
+    case DbField::shard_id:
+      return app.maint_shard_id;
+    case DbField::max_user:
+      return app.maint_max_user;
+    case DbField::shard_name:
+      return app.maint_shard_name;
+    case DbField::count:
+      break;
+  }
+  return app.db_instance;
+}
+
+void set_db_field_text(App& app, int index, std::string_view value) {
+  switch (static_cast<DbField>(index)) {
+    case DbField::instance:
+      app.db_instance.assign(value);
+      break;
+    case DbField::database:
+      app.db_database.assign(value);
+      break;
+    case DbField::user:
+      app.db_user.assign(value);
+      break;
+    case DbField::password:
+      app.db_password.assign(value);
+      break;
+    case DbField::agent_count:
+      app.maint_agent_count.assign(value);
+      break;
+    case DbField::shard_id:
+      app.maint_shard_id.assign(value);
+      break;
+    case DbField::max_user:
+      app.maint_max_user.assign(value);
+      break;
+    case DbField::shard_name:
+      app.maint_shard_name.assign(value);
+      break;
+    case DbField::count:
+      return;
+  }
+  app.database_ready = database_inputs_complete(app);
+}
+
+/// Which connection input is under the pointer, or -1.
+[[nodiscard]] int db_field_at(D2D1_SIZE_F size, D2D1_POINT_2F cursor) {
+  for (int index = 0; index < kDbFieldCount; ++index) {
+    if (inside(cursor, db_field_rect(size, index))) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+/// Paints one connection input. The password is dotted: the page is a live
+/// connection form, and a shoulder-surfer should not read the credential that the
+/// file already stores encrypted.
+void draw_db_field(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size, int index) {
+  const D2D1_RECT_F box = db_field_rect(size, index);
+  const D2D1_RECT_F label = db_label_rect(size, index);
+  const bool focused = app.page == Page::database && app.db_field == index;
+  const bool hot = focused || app.hot_db_field == index;
+
+  app.solid->SetColor(rgb(palette::muted));
+  draw_text(target, db_field_label(index), app.fmt_label.Get(), label, app.solid.Get());
+
+  app.solid->SetColor(rgb(hot && !focused ? palette::accent_soft : palette::card));
+  target.FillRoundedRectangle(D2D1::RoundedRect(box, 5.0F, 5.0F), app.solid.Get());
+  app.solid->SetColor(rgb(focused || hot ? palette::accent : palette::border_strong));
+  target.DrawRoundedRectangle(D2D1::RoundedRect(box, 5.0F, 5.0F), app.solid.Get(), 1.0F);
+
+  const D2D1_RECT_F text_box =
+      D2D1::RectF(box.left + 10.0F, box.top, box.right - 10.0F, box.bottom);
+  std::wstring text = widen_utf8(db_field_text(app, index));
+  const bool secret = static_cast<DbField>(index) == DbField::password;
+  if (secret) {
+    text.assign(text.size(), L'\u2022');
+  }
+
+  if (text.empty()) {
+    app.solid->SetColor(rgb(palette::faint));
+    draw_text(target, db_field_label(index), app.fmt_field.Get(), text_box, app.solid.Get());
+  } else {
+    app.solid->SetColor(rgb(palette::text));
+    draw_text(target, text, app.fmt_field.Get(), text_box, app.solid.Get());
+  }
+
+  if (focused && app.caret_on) {
+    // The caret sits at the end while the field is focused: click-to-position is
+    // not offered on the connection block, which keeps its editing simple.
+    const std::size_t position = std::min(app.db_caret, text.size());
+    const float caret_x =
+        std::min(prefix_width(app, text, position, text_box.left), text_box.right - 1.0F);
+    app.solid->SetColor(rgb(palette::accent));
+    target.FillRectangle(
+        D2D1::RectF(caret_x, box.top + 7.0F, caret_x + 1.0F, box.bottom - 7.0F),
+        app.solid.Get());
+  }
+}
+
+void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
+  // The connection inputs at the top, the database browser in the middle, and the
+  // shard-maintenance sub-section at the bottom. The two input blocks look alike,
+  // so the divider and its caption keep a connection setting from being mistaken
+  // for a maintenance one.
+  for (int index = 0; index <= static_cast<int>(DbField::password); ++index) {
+    draw_db_field(app, target, size, index);
+  }
+  const D2D1_RECT_F content = content_rect(size);
+  const float divider = maintenance_divider_top(size);
+  app.solid->SetColor(rgb(palette::border));
+  target.FillRectangle(
+      D2D1::RectF(content.left + 26.0F, divider, content.right - 26.0F, divider + 1.0F),
+      app.solid.Get());
+  app.solid->SetColor(rgb(palette::muted));
+  draw_text(target, L"SHARD MAINTENANCE \x2014 stored procedures", app.fmt_grid_head.Get(),
+            D2D1::RectF(content.left + 26.0F, divider + 5.0F, content.right - 26.0F,
+                        divider + 23.0F),
+            app.solid.Get());
+  for (int index = static_cast<int>(DbField::agent_count); index < kDbFieldCount; ++index) {
+    draw_db_field(app, target, size, index);
+  }
+
+  // One button per procedure. They are inert until a connection is open, which is
+  // why the disabled fill is drawn rather than the buttons being hidden: the
+  // operator can see what the page will offer.
+  for (int index = 0; index < kMaintenanceButtonCount; ++index) {
+    draw_button(app, target, maintenance_button_rect(size, index),
+                maintenance_button_label(index), false, app.maint_hot == index, app.connected);
+  }
+
+  // The note under the title already says why the button is inert, so the block
+  // does not draw a second hint over the table list.
+  const D2D1_RECT_F list = table_list_rect(size);
+  app.solid->SetColor(rgb(palette::card));
+  target.FillRoundedRectangle(D2D1::RoundedRect(list, 8.0F, 8.0F), app.solid.Get());
+  app.solid->SetColor(rgb(palette::border));
+  target.DrawRoundedRectangle(D2D1::RoundedRect(list, 8.0F, 8.0F), app.solid.Get(), 1.0F);
+
+  app.solid->SetColor(rgb(palette::muted));
+  draw_text(target, L"TABLES", app.fmt_grid_head.Get(),
+            D2D1::RectF(list.left + 14.0F, list.top + 12.0F, list.right - 14.0F,
+                        list.top + 30.0F),
+            app.solid.Get());
+  // `Add row` while the table is loaded and nothing is pending, `Insert row` once
+  // a new row exists. Empty cells of that row are left out of the INSERT.
+  draw_button(app, target, insert_button_rect(size),
+              app.pending_row >= 0 ? L"Insert row" : L"Add row", false, app.insert_hot,
+              app.connected && !app.table.columns.empty());
+
+  const std::vector<std::string> tables = replace::editor::certification_tables();
+  const D2D1_RECT_F rows_view = table_rows_view_rect(size);
+  target.PushAxisAlignedClip(rows_view, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  for (std::size_t index = 0; index < tables.size(); ++index) {
+    const D2D1_RECT_F row = table_row_rect(app, size, index);
+    if (row.bottom < rows_view.top || row.top > rows_view.bottom) {
+      continue;
+    }
+    const bool active = app.selected_table == static_cast<int>(index);
+    // The list is inert until a connection is open: clicking a table then would
+    // only produce a "not connected" message.
+    const bool enabled = app.connected;
+    const bool hot = enabled && app.hot_table == static_cast<int>(index);
+    if (active && enabled) {
+      app.solid->SetColor(rgb(palette::accent_soft));
+      target.FillRoundedRectangle(D2D1::RoundedRect(row, 5.0F, 5.0F), app.solid.Get());
+    } else if (hot) {
+      app.solid->SetColor(rgb(palette::background));
+      target.FillRoundedRectangle(D2D1::RoundedRect(row, 5.0F, 5.0F), app.solid.Get());
+    }
+    app.solid->SetColor(!enabled ? rgb(palette::faint)
+                                 : active ? rgb(palette::accent) : rgb(palette::text));
+    draw_text(target, widen_utf8(tables[index]), app.fmt_nav.Get(),
+              D2D1::RectF(row.left + 10.0F, row.top, row.right - 8.0F, row.bottom),
+              app.solid.Get());
+  }
+  target.PopAxisAlignedClip();
+
+  // The list's own scroll bar sits in the band reserved to the right of the rows.
+  // Drawn after the clip so the thumb is never clipped away with them.
+  draw_scrollbar(app, target, table_scrollbar_rect(size), app.table_vscroll,
+                 table_scroll_limit(size, tables.size()));
+
+  const D2D1_RECT_F area = grid_area(size);
+  app.solid->SetColor(rgb(palette::card));
+  target.FillRoundedRectangle(D2D1::RoundedRect(area, 8.0F, 8.0F), app.solid.Get());
+  app.solid->SetColor(rgb(palette::border));
+  target.DrawRoundedRectangle(D2D1::RoundedRect(area, 8.0F, 8.0F), app.solid.Get(), 1.0F);
+
+  if (app.table.columns.empty()) {
+    app.solid->SetColor(rgb(palette::faint));
+    draw_text(target,
+              app.database ? L"Choose a table on the left."
+                           : L"Press Connect, then choose a table.",
+              app.fmt_status.Get(),
+              D2D1::RectF(area.left + 16.0F, (area.top + area.bottom) / 2.0F - 10.0F,
+                          area.right - 16.0F, (area.top + area.bottom) / 2.0F + 10.0F),
+              app.solid.Get());
+    return;
+  }
+
+  // Column widths from the widest cell, capped so one long string cannot push
+  // every other column off screen.
+  const std::size_t columns = app.table.columns.size();
+  const std::vector<float> widths = grid_column_widths(app);
+
+  target.PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+  // Header band, then striped rows.
+  app.solid->SetColor(rgb(palette::grid_header));
+  target.FillRectangle(D2D1::RectF(area.left, area.top, area.right,
+                                   area.top + kGridHeaderHeight),
+                       app.solid.Get());
+
+  float x = area.left + 8.0F - app.grid_scroll;
+  for (std::size_t column = 0; column < columns; ++column) {
+    app.solid->SetColor(rgb(palette::muted));
+    draw_text(target, widen_utf8(app.table.columns[column]), app.fmt_grid_head.Get(),
+              D2D1::RectF(x + 8.0F, area.top, x + widths[column] - 6.0F,
+                          area.top + kGridHeaderHeight),
+              app.solid.Get());
+    x += widths[column];
+  }
+
+  // Rows are offset by the vertical scroll, so a row is reachable by scrolling to
+  // it rather than only by having it near the top of the table.
+  float y = area.top + kGridHeaderHeight - app.grid_vscroll;
+  for (std::size_t index = 0; index < app.table.rows.size(); ++index) {
+    if (y + kGridRowHeight < area.top + kGridHeaderHeight) {
+      y += kGridRowHeight;
+      continue;
+    }
+    if (y > area.bottom) {
+      break;
+    }
+    const bool editing_row = app.grid_row == static_cast<int>(index);
+    const bool pending = app.pending_row == static_cast<int>(index);
+    if (editing_row || pending) {
+      app.solid->SetColor(rgb(palette::accent_soft));
+      target.FillRectangle(D2D1::RectF(area.left, y, area.right, y + kGridRowHeight),
+                           app.solid.Get());
+    } else if (index % 2 == 1) {
+      app.solid->SetColor(rgb(palette::background, 0.6F));
+      target.FillRectangle(D2D1::RectF(area.left, y, area.right, y + kGridRowHeight),
+                           app.solid.Get());
+    }
+    float cell_x = area.left + 8.0F - app.grid_scroll;
+    for (std::size_t column = 0; column < columns && column < app.table.rows[index].size();
+         ++column) {
+      const D2D1_RECT_F cell =
+          D2D1::RectF(cell_x + 4.0F, y, cell_x + widths[column] - 2.0F, y + kGridRowHeight);
+      if (editing_row && app.grid_column == static_cast<int>(column)) {
+        // The edited cell shows the draft text over a white box, so the operator
+        // sees exactly what will be written.
+        app.solid->SetColor(rgb(palette::card));
+        target.FillRectangle(cell, app.solid.Get());
+        app.solid->SetColor(rgb(palette::accent));
+        target.DrawRectangle(cell, app.solid.Get(), 1.0F);
+        app.solid->SetColor(rgb(palette::text));
+        draw_text(target, app.grid_edit, app.fmt_grid.Get(),
+                  D2D1::RectF(cell.left + 4.0F, cell.top, cell.right - 2.0F, cell.bottom),
+                  app.solid.Get());
+        if (app.caret_on) {
+          const std::size_t position = std::min(app.grid_caret, app.grid_edit.size());
+          const float caret_x =
+              std::min(prefix_width(app, app.grid_edit, position, cell.left + 4.0F),
+                       cell.right - 2.0F);
+          target.FillRectangle(
+              D2D1::RectF(caret_x, cell.top + 3.0F, caret_x + 1.0F, cell.bottom - 3.0F),
+              app.solid.Get());
+        }
+      } else {
+        const std::string& value = app.table.rows[index][column];
+        if (pending && value.empty()) {
+          // An empty cell of the new row is left out of the INSERT, so it is
+          // shown as such rather than as an empty string.
+          app.solid->SetColor(rgb(palette::faint));
+          draw_text(target, L"omit", app.fmt_grid.Get(),
+                    D2D1::RectF(cell.left + 4.0F, cell.top, cell.right, cell.bottom),
+                    app.solid.Get());
+        } else {
+          app.solid->SetColor(value == "NULL" ? rgb(palette::faint) : rgb(palette::text));
+          draw_text(target, widen_utf8(value), app.fmt_grid.Get(),
+                    D2D1::RectF(cell.left + 4.0F, cell.top, cell.right, cell.bottom),
+                    app.solid.Get());
+        }
+      }
+      cell_x += widths[column];
+    }
+    y += kGridRowHeight;
+  }
+
+  target.PopAxisAlignedClip();
+
+  // The grid's scroll bar replaces the old "scroll for more" hint: the thumb shows
+  // both that there is more and how much of the table is on screen.
+  draw_scrollbar(app, target, grid_scrollbar_rect(size), app.grid_vscroll,
+                 grid_vscroll_limit(app, size));
+}
+
+void draw_status(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
+  const D2D1_RECT_F bar = status_rect(size);
+  app.solid->SetColor(rgb(palette::card));
+  target.FillRectangle(bar, app.solid.Get());
+  app.solid->SetColor(rgb(palette::border));
+  target.FillRectangle(D2D1::RectF(bar.left, bar.top, bar.right, bar.top + 1.0F),
+                       app.solid.Get());
+
+  app.solid->SetColor(app.status_warning ? rgb(palette::danger) : rgb(palette::muted));
+  draw_text(target, widen_utf8(app.status), app.fmt_status.Get(),
+            D2D1::RectF(bar.left + 16.0F, bar.top, bar.right - 220.0F, bar.bottom),
+            app.solid.Get());
+
+  if (app.page == Page::configuration) {
+    app.solid->SetColor(rgb(form_dirty(app) ? palette::accent : palette::faint));
+    draw_text(target, form_dirty(app) ? L"Unsaved changes" : L"Saved",
+              app.fmt_status.Get(),
+              D2D1::RectF(bar.right - 200.0F, bar.top, bar.right - 16.0F, bar.bottom),
+              app.solid.Get());
+  }
+}
+
+void paint(App& app) {
+  if (app.window == nullptr || !create_device_resources(app)) {
+    return;
+  }
+  const D2D1_SIZE_F size = client_size(app);
+  if (size.width < 1.0F || size.height < 1.0F) {
+    return;
+  }
+  ID2D1RenderTarget& target = *app.target.Get();
+  target.BeginDraw();
+  target.Clear(rgb(palette::background));
+
+  draw_sidebar(app, target, size);
+  draw_header(app, target, size);
+  if (app.page == Page::configuration) {
+    draw_form(app, target, size);
+  } else {
+    draw_database(app, target, size);
+  }
+  draw_status(app, target, size);
+
+  if (target.EndDraw(nullptr, nullptr) == D2DERR_RECREATE_TARGET) {
+    discard_device_resources(app);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+
+/// Clamps the caret and the anchor to the field's current text length.
+void clamp_caret(App& app) {
+  if (app.focused == Field::count) {
+    return;
+  }
+  const std::size_t length = widen_utf8(app.form.text(app.focused)).size();
+  app.caret = std::min(app.caret, length);
+  app.selection_anchor = std::min(app.selection_anchor, length);
+}
+
+/// Selection as a half-open range, always ordered low to high.
+[[nodiscard]] Selection selection_of(const App& app) {
+  const std::size_t low = std::min(app.caret, app.selection_anchor);
+  const std::size_t high = std::max(app.caret, app.selection_anchor);
+  return Selection{low, high};
+}
+
+/// Puts the caret at `position` and collapses the selection there.
+void place_caret(App& app, std::size_t position) {
+  app.caret = position;
+  app.selection_anchor = position;
+  clamp_caret(app);
+}
+
+void select_all(App& app) {
+  if (app.focused == Field::count) {
+    return;
+  }
+  app.selection_anchor = 0;
+  app.caret = widen_utf8(app.form.text(app.focused)).size();
+}
+
+/// Replaces the selection with `insert`, which is what typing and pasting do.
+void replace_selection(App& app, const std::wstring& insert) {
+  if (app.focused == Field::count) {
+    return;
+  }
+  std::wstring text = widen_utf8(app.form.text(app.focused));
+  const Selection selection = selection_of(app);
+  const std::size_t begin = std::min(selection.begin, text.size());
+  const std::size_t end = std::min(selection.end, text.size());
+  text.replace(begin, end - begin, insert);
+  app.form.set_text(app.focused, narrow_utf8(text));
+  mark_edited(app);
+  place_caret(app, std::min(begin + insert.size(), text.size()));
+}
+
+/// The selected text, for Ctrl+C.
+[[nodiscard]] std::wstring selected_text(const App& app) {
+  if (app.focused == Field::count) {
+    return {};
+  }
+  const std::wstring text = widen_utf8(app.form.text(app.focused));
+  const Selection selection = selection_of(app);
+  if (selection.empty() || selection.begin >= text.size()) {
+    return {};
+  }
+  const std::size_t end = std::min(selection.end, text.size());
+  return text.substr(selection.begin, end - selection.begin);
+}
+
+/// Copies `text` to the clipboard. Returns false when the clipboard is busy, which
+/// is a normal transient state and not worth an error dialog.
+[[nodiscard]] bool copy_to_clipboard(HWND window, const std::wstring& text) {
+  if (text.empty() || OpenClipboard(window) == FALSE) {
+    return false;
+  }
+  EmptyClipboard();
+  const std::size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+  HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+  if (memory == nullptr) {
+    CloseClipboard();
+    return false;
+  }
+  void* destination = GlobalLock(memory);
+  if (destination == nullptr) {
+    GlobalFree(memory);
+    CloseClipboard();
+    return false;
+  }
+  std::memcpy(destination, text.c_str(), bytes);
+  GlobalUnlock(memory);
+  if (SetClipboardData(CF_UNICODETEXT, memory) == nullptr) {
+    GlobalFree(memory);
+    CloseClipboard();
+    return false;
+  }
+  // The clipboard owns the block now.
+  CloseClipboard();
+  return true;
+}
+
+/// Clipboard text, or empty when there is none or it is not text.
+[[nodiscard]] std::wstring paste_from_clipboard(HWND window) {
+  if (OpenClipboard(window) == FALSE) {
+    return {};
+  }
+  std::wstring text;
+  HANDLE data = GetClipboardData(CF_UNICODETEXT);
+  if (data != nullptr) {
+    const auto* source = static_cast<const wchar_t*>(GlobalLock(data));
+    if (source != nullptr) {
+      text.assign(source);
+      GlobalUnlock(data);
+    }
+  }
+  CloseClipboard();
+  // A pasted value must not smuggle a newline into a single-line field.
+  text.erase(std::remove_if(text.begin(), text.end(),
+                            [](wchar_t character) {
+                              return character == L'\r' || character == L'\n' ||
+                                     character == L'\t';
+                            }),
+             text.end());
+  return text;
+}
+
+void focus_field(App& app, Field field) {
+  app.focused = field;
+  if (field == Field::count) {
+    return;
+  }
+  // A click that focuses a field places the caret at the end; a click that merely
+  // moves between fields keeps the previous offset clamped to the new text.
+  place_caret(app, widen_utf8(app.form.text(field)).size());
+  // Keep the focused row inside the card, so Tab cannot hide the caret.
+  const D2D1_SIZE_F size = client_size(app);
+  const D2D1_RECT_F card = card_rect(size);
+  for (std::size_t row = 0; row < kFormRows.size(); ++row) {
+    if (kFormRows[row].left != field && kFormRows[row].right != field) {
+      continue;
+    }
+    const RowBoxes boxes = row_boxes(app, size, row);
+    if (boxes.left.top < card.top + kPadding) {
+      app.scroll = std::max(0.0F, row_offset(row) - kPadding);
+    } else if (boxes.left.bottom > card.bottom - kPadding) {
+      app.scroll = row_offset(row) + kLabelHeight + 6.0F + kBoxHeight + kPadding -
+                   (card.bottom - card.top);
+    }
+    break;
+  }
+}
+
+/// Handles one typed character. Control characters arrive as WM_CHAR too, so the
+/// printable range is filtered here rather than in the message handler.
+void type_character(App& app, wchar_t character) {
+  if (app.focused == Field::count) {
+    return;
+  }
+  if (character < 0x20 || character == 0x7F) {
+    return;
+  }
+  replace_selection(app, std::wstring(1, character));
+}
+
+void backspace(App& app) {
+  if (app.focused == Field::count) {
+    return;
+  }
+  if (!selection_of(app).empty()) {
+    replace_selection(app, {});
+    return;
+  }
+  std::wstring text = widen_utf8(app.form.text(app.focused));
+  const std::size_t position = std::min(app.caret, text.size());
+  if (position == 0) {
+    return;
+  }
+  text.erase(position - 1, 1);
+  app.form.set_text(app.focused, narrow_utf8(text));
+  mark_edited(app);
+  place_caret(app, position - 1);
+}
+
+void delete_forward(App& app) {
+  if (app.focused == Field::count) {
+    return;
+  }
+  if (!selection_of(app).empty()) {
+    replace_selection(app, {});
+    return;
+  }
+  std::wstring text = widen_utf8(app.form.text(app.focused));
+  const std::size_t position = std::min(app.caret, text.size());
+  if (position >= text.size()) {
+    return;
+  }
+  text.erase(position, 1);
+  app.form.set_text(app.focused, narrow_utf8(text));
+  mark_edited(app);
+  clamp_caret(app);
+}
+
+/// Moves focus between fields the way Tab does, wrapping at the ends.
+void move_focus(App& app, bool backwards) {
+  int next = app.focused == Field::count ? -1 : static_cast<int>(app.focused);
+  next = backwards ? (next <= 0 ? kFieldCount - 1 : next - 1)
+                   : (next + 1 >= kFieldCount ? 0 : next + 1);
+  focus_field(app, static_cast<Field>(next));
+}
+
+[[nodiscard]] bool field_at(const App& app, D2D1_SIZE_F size, D2D1_POINT_2F cursor,
+                            Field& field) {
+  for (std::size_t row = 0; row < kFormRows.size(); ++row) {
+    const RowBoxes boxes = row_boxes(app, size, row);
+    if (inside(cursor, boxes.left)) {
+      field = kFormRows[row].left;
+      return true;
+    }
+    if (kFormRows[row].right != Field::count && inside(cursor, boxes.right)) {
+      field = kFormRows[row].right;
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Caret position for a click, approximated by the measured prefix width.
+[[nodiscard]] std::size_t caret_for_click(App& app, Field field, const D2D1_RECT_F& box,
+                                           float x) {
+  const std::wstring text = widen_utf8(app.form.text(field));
+  if (text.empty() || app.dwrite == nullptr) {
+    return 0;
+  }
+  for (std::size_t length = 1; length <= text.size(); ++length) {
+    ComPtr<IDWriteTextLayout> layout;
+    DWRITE_TEXT_METRICS metrics{};
+    if (FAILED(app.dwrite->CreateTextLayout(text.data(), static_cast<UINT32>(length),
+                                            app.fmt_field.Get(), 4096.0F, kBoxHeight,
+                                            layout.GetAddressOf())) ||
+        FAILED(layout->GetMetrics(&metrics))) {
+      return text.size();
+    }
+    if (box.left + 10.0F + metrics.widthIncludingTrailingWhitespace > x) {
+      return length - 1;
+    }
+  }
+  return text.size();
+}
+
+// ---------------------------------------------------------------------------
+// Window procedure
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] App* app_of(HWND window) {
+  return reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+}
+
+void enable_light_title_bar(HWND window) {
+  const BOOL dark = FALSE;
+  if (FAILED(DwmSetWindowAttribute(window, 20, &dark, sizeof(dark)))) {
+    DwmSetWindowAttribute(window, 19, &dark, sizeof(dark));
+  }
+  const COLORREF caption = RGB(0xF7, 0xF8, 0xF9);
+  const COLORREF text = RGB(0x3A, 0x3F, 0x46);
+  const COLORREF border = RGB(0xD7, 0xDA, 0xDE);
+  DwmSetWindowAttribute(window, 35, &caption, sizeof(caption));
+  DwmSetWindowAttribute(window, 36, &text, sizeof(text));
+  DwmSetWindowAttribute(window, 34, &border, sizeof(border));
+}
+
+/// Runs the header buttons and sidebar for one click. Returns true when the click
+/// was consumed here.
+[[nodiscard]] bool chrome_click(App& app, D2D1_POINT_2F cursor, D2D1_SIZE_F size) {
+  for (std::size_t index = 0; index < 2; ++index) {
+    if (inside(cursor, nav_rect(index))) {
+      app.page = static_cast<Page>(index);
+      app.focused = Field::count;
+      InvalidateRect(app.window, nullptr, FALSE);
+      return true;
+    }
+  }
+
+  if (app.page == Page::database) {
+    const HeaderButtons buttons = header_buttons(size, false);
+    if (inside(cursor, buttons.primary)) {
+      // One button for both directions, so it cannot disagree with the state.
+      toggle_database(app);
+      InvalidateRect(app.window, nullptr, FALSE);
+      return true;
+    }
+    // The maintenance buttons are part of the block above the table list, so they
+    // are tested before the list and the grid.
+    for (int index = 0; index < kMaintenanceButtonCount; ++index) {
+      if (inside(cursor, maintenance_button_rect(size, index))) {
+        run_maintenance_action(app, kMaintenanceButtons[index]);
+        InvalidateRect(app.window, nullptr, FALSE);
+        return true;
+      }
+    }
+    // The connection inputs own the top of the page.
+    const int db_index = db_field_at(size, cursor);
+    if (db_index >= 0) {
+      app.db_field = db_index;
+      app.db_caret = widen_utf8(db_field_text(app, db_index)).size();
+      app.db_anchor = app.db_caret;
+      return true;
+    }
+    if (!app.connected) {
+      // Nothing below the connection block is clickable until the database is
+      // open, so a table cannot be chosen before the inputs are complete.
+      if (db_field_at(size, cursor) < 0) {
+        app.db_field = -1;
+      }
+      return false;
+    }
+    const std::vector<std::string> tables = replace::editor::certification_tables();
+    // The two scroll bars come before the list and the grid: their tracks overlap
+    // the last few pixels of each band, and a drag has to start on the bar.
+    if (inside(cursor, table_scrollbar_rect(size))) {
+      const D2D1_RECT_F track = table_scrollbar_rect(size);
+      app.table_drag = true;
+      app.table_vscroll = scrollbar_offset_for_pointer(
+          track, cursor.y, table_scroll_limit(size, tables.size()));
+      SetCapture(app.window);
+      InvalidateRect(app.window, nullptr, FALSE);
+      return true;
+    }
+    if (inside(cursor, grid_scrollbar_rect(size))) {
+      const D2D1_RECT_F track = grid_scrollbar_rect(size);
+      app.grid_drag = true;
+      app.grid_vscroll =
+          scrollbar_offset_for_pointer(track, cursor.y, grid_vscroll_limit(app, size));
+      SetCapture(app.window);
+      InvalidateRect(app.window, nullptr, FALSE);
+      return true;
+    }
+    if (inside(cursor, insert_button_rect(size))) {
+      if (app.pending_row >= 0) {
+        insert_pending_row(app);
+      } else {
+        add_pending_row(app);
+      }
+      InvalidateRect(app.window, nullptr, FALSE);
+      return true;
+    }
+    for (std::size_t index = 0; index < tables.size(); ++index) {
+      // A row scrolled out of the band is not clickable, so the hit test is
+      // bounded by the same rectangle the drawing is clipped to.
+      if (inside(cursor, table_rows_view_rect(size)) &&
+          inside(cursor, table_row_rect(app, size, index))) {
+        load_table(app, static_cast<int>(index));
+        InvalidateRect(app.window, nullptr, FALSE);
+        return true;
+      }
+    }
+    // A click in the grid starts editing that cell. A click elsewhere in the row
+    // area commits what is already open, which is what a click-away should do.
+    int row = -1;
+    int column = -1;
+    if (cell_at(app, size, cursor, row, column)) {
+      if (app.grid_row >= 0 && (app.grid_row != row || app.grid_column != column)) {
+        commit_cell_edit(app);
+      }
+      if (app.grid_row < 0) {
+        begin_cell_edit(app, row, column);
+      }
+      InvalidateRect(app.window, nullptr, FALSE);
+      return true;
+    }
+    if (app.grid_row >= 0) {
+      commit_cell_edit(app);
+      InvalidateRect(app.window, nullptr, FALSE);
+      return true;
+    }
+    return false;
+  }
+
+  const HeaderButtons buttons = header_buttons(size, true);
+  if (inside(cursor, buttons.primary)) {
+    save_config(app);
+    InvalidateRect(app.window, nullptr, FALSE);
+    return true;
+  }
+  if (inside(cursor, buttons.secondary)) {
+    reload_config(app);
+    InvalidateRect(app.window, nullptr, FALSE);
+    return true;
+  }
+  return false;
+}
+
+LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+  App* app = app_of(window);
+
+  switch (message) {
+    case WM_CREATE: {
+      const auto* created = reinterpret_cast<const CREATESTRUCTW*>(lparam);
+      app = static_cast<App*>(created->lpCreateParams);
+      SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+      app->window = window;
+      const UINT dpi = GetDpiForWindow(window);
+      app->dpi = dpi == 0 ? 96 : dpi;
+      SetTimer(window, kCaretTimer, 530, nullptr);
+      enable_light_title_bar(window);
+      return 0;
+    }
+    case WM_DESTROY:
+      KillTimer(window, kCaretTimer);
+      PostQuitMessage(0);
+      return 0;
+    case WM_SIZE:
+      if (app != nullptr && app->target) {
+        app->target->Resize(D2D1::SizeU(std::max<UINT32>(1, LOWORD(lparam)),
+                                        std::max<UINT32>(1, HIWORD(lparam))));
+      }
+      InvalidateRect(window, nullptr, FALSE);
+      return 0;
+    case WM_GETMINMAXINFO: {
+      auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
+      // Written in 96 DPI logical units and scaled, so the minimum never clips a
+      // panel on a high-DPI monitor.
+      const UINT dpi = (app != nullptr && app->dpi != 0) ? app->dpi : 96;
+      const float scale = static_cast<float>(dpi) / 96.0F;
+      info->ptMinTrackSize.x = static_cast<LONG>(900.0F * scale);
+      info->ptMinTrackSize.y = static_cast<LONG>(620.0F * scale);
+      return 0;
+    }
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_DPICHANGED:
+      if (app != nullptr) {
+        app->dpi = HIWORD(wparam);
+        const auto* suggested = reinterpret_cast<const RECT*>(lparam);
+        SetWindowPos(window, nullptr, suggested->left, suggested->top,
+                     suggested->right - suggested->left, suggested->bottom - suggested->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        discard_device_resources(*app);
+        InvalidateRect(window, nullptr, FALSE);
+      }
+      return 0;
+    case WM_TIMER:
+      if (app != nullptr && wparam == kCaretTimer) {
+        app->caret_on = !app->caret_on;
+        if (app->focused != Field::count || app->db_field >= 0 || app->grid_row >= 0) {
+          InvalidateRect(window, nullptr, FALSE);
+        }
+      }
+      return 0;
+    case WM_PAINT: {
+      PAINTSTRUCT paint_struct{};
+      BeginPaint(window, &paint_struct);
+      if (app != nullptr) {
+        paint(*app);
+      }
+      EndPaint(window, &paint_struct);
+      return 0;
+    }
+    case WM_CHAR:
+      if (app != nullptr) {
+        // Ctrl+key arrives as a control character; routing it here would insert
+        // garbage, so those are handled in WM_KEYDOWN instead.
+        if (wparam < 0x20 && wparam != L'\t' && wparam != L'\b') {
+          return 0;
+        }
+        if (app->grid_row >= 0) {
+          // A cell draft is a single-line value: Enter commits, Escape abandons.
+          if (wparam == L'\r') {
+            commit_cell_edit(*app);
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          }
+          if (wparam == L'\b') {
+            if (app->grid_caret > 0 && app->grid_caret <= app->grid_edit.size()) {
+              app->grid_edit.erase(app->grid_caret - 1, 1);
+              --app->grid_caret;
+            }
+          } else if (wparam >= 0x20 && wparam != 0x7F) {
+            const std::size_t caret = std::min(app->grid_caret, app->grid_edit.size());
+            app->grid_edit.insert(caret, 1, static_cast<wchar_t>(wparam));
+            app->grid_caret = caret + 1;
+          }
+          InvalidateRect(window, nullptr, FALSE);
+          return 0;
+        }
+        if (app->page == Page::database && app->db_field >= 0) {
+          // The connection block is a small set of single-line inputs: typing
+          // inserts at the caret, and backspace deletes the character before it.
+          std::wstring wide = widen_utf8(db_field_text(*app, app->db_field));
+          const std::size_t caret = std::min(app->db_caret, wide.size());
+          if (wparam == L'\b') {
+            if (caret > 0) {
+              wide.erase(caret - 1, 1);
+            }
+            set_db_field_text(*app, app->db_field, narrow_utf8(wide));
+            app->db_caret = caret > 0 ? caret - 1 : 0;
+            app->db_anchor = app->db_caret;
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          }
+          if (wparam >= 0x20 && wparam != 0x7F) {
+            wide.insert(caret, 1, static_cast<wchar_t>(wparam));
+            set_db_field_text(*app, app->db_field, narrow_utf8(wide));
+            app->db_caret = caret + 1;
+            app->db_anchor = app->db_caret;
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          }
+          return 0;
+        }
+        if (wparam == L'\t') {
+          move_focus(*app, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+        } else if (wparam == L'\b') {
+          backspace(*app);
+        } else {
+          type_character(*app, static_cast<wchar_t>(wparam));
+        }
+        InvalidateRect(window, nullptr, FALSE);
+      }
+      return 0;
+    case WM_KEYDOWN:
+      if (app != nullptr) {
+        if ((GetKeyState(VK_CONTROL) & 0x8000) != 0 && wparam == 'S') {
+          save_config(*app);
+          InvalidateRect(window, nullptr, FALSE);
+          return 0;
+        }
+        const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (app->grid_row >= 0) {
+          switch (wparam) {
+            case VK_ESCAPE:
+              cancel_cell_edit(*app);
+              set_status(*app, false, "Edit cancelled.");
+              InvalidateRect(window, nullptr, FALSE);
+              return 0;
+            case VK_RETURN:
+              commit_cell_edit(*app);
+              InvalidateRect(window, nullptr, FALSE);
+              return 0;
+            case VK_LEFT:
+              if (app->grid_caret > 0) {
+                --app->grid_caret;
+              }
+              InvalidateRect(window, nullptr, FALSE);
+              return 0;
+            case VK_RIGHT:
+              if (app->grid_caret < app->grid_edit.size()) {
+                ++app->grid_caret;
+              }
+              InvalidateRect(window, nullptr, FALSE);
+              return 0;
+            case VK_HOME:
+              app->grid_caret = 0;
+              InvalidateRect(window, nullptr, FALSE);
+              return 0;
+            case VK_END:
+              app->grid_caret = app->grid_edit.size();
+              InvalidateRect(window, nullptr, FALSE);
+              return 0;
+            case VK_DELETE:
+              if (app->grid_caret < app->grid_edit.size()) {
+                app->grid_edit.erase(app->grid_caret, 1);
+              }
+              InvalidateRect(window, nullptr, FALSE);
+              return 0;
+            default:
+              break;
+          }
+          return 0;
+        }
+        if (app->page == Page::database && app->db_field >= 0) {
+          // Only the keys a single-line connection input needs; the rest keeps
+          // its normal meaning for the window.
+          switch (wparam) {
+            case VK_ESCAPE:
+            case VK_RETURN:
+              app->db_field = -1;
+              InvalidateRect(window, nullptr, FALSE);
+              return 0;
+            case VK_LEFT:
+              if (app->db_caret > 0) {
+                --app->db_caret;
+              }
+              app->db_anchor = app->db_caret;
+              InvalidateRect(window, nullptr, FALSE);
+              return 0;
+            case VK_RIGHT:
+              ++app->db_caret;
+              if (app->db_caret > widen_utf8(db_field_text(*app, app->db_field)).size()) {
+                app->db_caret = widen_utf8(db_field_text(*app, app->db_field)).size();
+              }
+              app->db_anchor = app->db_caret;
+              InvalidateRect(window, nullptr, FALSE);
+              return 0;
+            case VK_HOME:
+              app->db_caret = 0;
+              app->db_anchor = 0;
+              InvalidateRect(window, nullptr, FALSE);
+              return 0;
+            case VK_END:
+              app->db_caret = widen_utf8(db_field_text(*app, app->db_field)).size();
+              app->db_anchor = app->db_caret;
+              InvalidateRect(window, nullptr, FALSE);
+              return 0;
+            case VK_DELETE:
+              // Deleting forward from a text that only grows at the caret is the
+              // same as backspace when the caret is already at the end.
+              if (app->db_caret >= widen_utf8(db_field_text(*app, app->db_field)).size()) {
+                return 0;
+              }
+              return 0;
+            case VK_TAB: {
+              const int next = shift ? (app->db_field + kDbFieldCount - 1) % kDbFieldCount
+                                     : (app->db_field + 1) % kDbFieldCount;
+              app->db_field = next;
+              app->db_caret = widen_utf8(db_field_text(*app, next)).size();
+              app->db_anchor = app->db_caret;
+              InvalidateRect(window, nullptr, FALSE);
+              return 0;
+            }
+            default:
+              break;
+          }
+          if (control) {
+            return 0;
+          }
+          InvalidateRect(window, nullptr, FALSE);
+          return 0;
+        }
+        // Escape with no cell open throws away the row being added, which is the
+        // only way out of it apart from choosing another table.
+        if (app->page == Page::database && app->pending_row >= 0 && app->db_field < 0 &&
+            wparam == VK_ESCAPE) {
+          discard_pending_row(*app);
+          InvalidateRect(window, nullptr, FALSE);
+          return 0;
+        }
+        if (control && wparam == 'A') {
+          select_all(*app);
+          InvalidateRect(window, nullptr, FALSE);
+          return 0;
+        }
+        if (control && wparam == 'C') {
+          static_cast<void>(copy_to_clipboard(window, selected_text(*app)));
+          return 0;
+        }
+        if (control && wparam == 'V') {
+          const std::wstring clipboard = paste_from_clipboard(window);
+          if (!clipboard.empty()) {
+            replace_selection(*app, clipboard);
+          }
+          InvalidateRect(window, nullptr, FALSE);
+          return 0;
+        }
+        switch (wparam) {
+          case VK_ESCAPE:
+            app->focused = Field::count;
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          case VK_LEFT:
+            // Shift extends the selection from the anchor; a plain arrow collapses
+            // it and moves from the edge it was nearest to.
+            if (shift) {
+              if (app->caret > 0) {
+                --app->caret;
+              }
+            } else {
+              const Selection selection = selection_of(*app);
+              place_caret(*app, selection.empty() ? (app->caret > 0 ? app->caret - 1 : 0)
+                                                  : selection.begin);
+            }
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          case VK_RIGHT:
+            if (shift) {
+              ++app->caret;
+              clamp_caret(*app);
+            } else {
+              const Selection selection = selection_of(*app);
+              place_caret(*app, selection.empty()
+                                     ? app->caret + 1
+                                     : selection.end);
+            }
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          case VK_HOME:
+            if (shift) {
+              app->caret = 0;
+              clamp_caret(*app);
+            } else {
+              place_caret(*app, 0);
+            }
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          case VK_END:
+            if (shift) {
+              app->caret = widen_utf8(app->form.text(app->focused)).size();
+            } else {
+              place_caret(*app, widen_utf8(app->form.text(app->focused)).size());
+            }
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          case VK_DELETE:
+            delete_forward(*app);
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          case VK_DOWN:
+          case VK_UP:
+            if (app->page == Page::database) {
+              const int delta = wparam == VK_DOWN ? 1 : -1;
+              const int limit =
+                  static_cast<int>(replace::editor::certification_tables().size()) - 1;
+              app->grid_scroll =
+                  std::max(0.0F, app->grid_scroll + static_cast<float>(delta) *
+                                                       kGridRowHeight * 3.0F);
+              static_cast<void>(limit);
+              InvalidateRect(window, nullptr, FALSE);
+              return 0;
+            }
+            move_focus(*app, wparam == VK_UP);
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          default:
+            break;
+        }
+      }
+      break;
+    case WM_MOUSEWHEEL:
+      if (app != nullptr) {
+        const int delta = GET_WHEEL_DELTA_WPARAM(wparam);
+        if (app->page == Page::configuration) {
+          const D2D1_SIZE_F size = client_size(*app);
+          const float view = card_rect(size).bottom - card_rect(size).top;
+          const float limit = std::max(0.0F, form_content_height() - view);
+          app->scroll = std::clamp(app->scroll - static_cast<float>(delta) / 120.0F * 48.0F,
+                                   0.0F, limit);
+        } else {
+          const D2D1_SIZE_F size = client_size(*app);
+          const float step = static_cast<float>(delta) / 120.0F * 48.0F;
+          // The pointer picks which of the two scrollable bands moves: the table
+          // list on the left, or the grid on the right.
+          if (inside(app->last_cursor, table_list_rect(size))) {
+            app->table_vscroll =
+                std::clamp(app->table_vscroll - step, 0.0F,
+                           table_scroll_limit(size,
+                                              replace::editor::certification_tables().size()));
+          } else {
+            const float total = static_cast<float>(app->table.rows.size()) * kGridRowHeight;
+            const float view = grid_area(size).bottom - grid_area(size).top - kGridHeaderHeight;
+            app->grid_vscroll =
+                std::clamp(app->grid_vscroll - step, 0.0F, std::max(0.0F, total - view));
+          }
+        }
+        InvalidateRect(window, nullptr, FALSE);
+      }
+      return 0;
+    case WM_MOUSEMOVE:
+      if (app != nullptr) {
+        const D2D1_POINT_2F cursor = mouse_point(*app, lparam);
+        app->last_cursor = cursor;
+        const D2D1_SIZE_F size = client_size(*app);
+
+        // A scroll-bar drag owns the pointer until release: the thumb follows it
+        // even past the track, which is how a native bar behaves.
+        if (app->page == Page::database && (app->table_drag || app->grid_drag)) {
+          if (app->table_drag) {
+            app->table_vscroll = scrollbar_offset_for_pointer(
+                table_scrollbar_rect(size), cursor.y,
+                table_scroll_limit(size, replace::editor::certification_tables().size()));
+          }
+          if (app->grid_drag) {
+            app->grid_vscroll = scrollbar_offset_for_pointer(
+                grid_scrollbar_rect(size), cursor.y, grid_vscroll_limit(*app, size));
+          }
+          InvalidateRect(window, nullptr, FALSE);
+          return 0;
+        }
+
+        // Dragging inside a focused field extends the selection: the anchor stays
+        // where the press put it and the caret follows the pointer, clamped to the
+        // text so a drag past the end selects to the end.
+        if (app->selecting && app->page == Page::configuration &&
+            app->focused != Field::count) {
+          const Field drag_field = app->focused;
+          for (std::size_t row = 0; row < kFormRows.size(); ++row) {
+            const RowBoxes boxes = row_boxes(*app, size, row);
+            if (kFormRows[row].left == drag_field) {
+              app->caret = caret_for_click(*app, drag_field, boxes.left, cursor.x);
+              clamp_caret(*app);
+            } else if (kFormRows[row].right == drag_field) {
+              app->caret = caret_for_click(*app, drag_field, boxes.right, cursor.x);
+              clamp_caret(*app);
+            }
+          }
+          InvalidateRect(window, nullptr, FALSE);
+        }
+
+        Field field = Field::count;
+        if (app->page == Page::configuration && !field_at(*app, size, cursor, field)) {
+          field = Field::count;
+        }
+        const int db_hot =
+            app->page == Page::database ? db_field_at(size, cursor) : -1;
+        int nav = -1;
+        for (std::size_t index = 0; index < 2; ++index) {
+          if (inside(cursor, nav_rect(index))) {
+            nav = static_cast<int>(index);
+          }
+        }
+        int table = -1;
+        if (app->page == Page::database && app->connected &&
+            inside(cursor, table_rows_view_rect(size))) {
+          const std::size_t count = replace::editor::certification_tables().size();
+          for (std::size_t index = 0; index < count; ++index) {
+            if (inside(cursor, table_row_rect(*app, size, index))) {
+              table = static_cast<int>(index);
+            }
+          }
+        }
+        int maintenance = -1;
+        if (app->page == Page::database) {
+          for (int index = 0; index < kMaintenanceButtonCount; ++index) {
+            if (inside(cursor, maintenance_button_rect(size, index))) {
+              maintenance = index;
+            }
+          }
+        }
+        const bool insert =
+            app->page == Page::database && inside(cursor, insert_button_rect(size));
+
+        const HeaderButtons buttons = header_buttons(size, app->page == Page::configuration);
+        const bool save = inside(cursor, buttons.primary);
+        const bool secondary =
+            app->page == Page::configuration && inside(cursor, buttons.secondary);
+
+        if (field != app->hot_field || nav != app->hot_nav || table != app->hot_table ||
+            save != app->save_hot || secondary != app->reload_hot ||
+            insert != app->insert_hot || maintenance != app->maint_hot ||
+            db_hot != app->hot_db_field) {
+          app->hot_field = field;
+          app->hot_nav = nav;
+          app->hot_table = table;
+          app->hot_db_field = db_hot;
+          app->save_hot = save;
+          app->reload_hot = secondary;
+          app->connect_hot = save;
+          app->insert_hot = insert;
+          app->maint_hot = maintenance;
+          InvalidateRect(window, nullptr, FALSE);
+        }
+        // The pointer shape is chosen in `WM_SETCURSOR`, not here: setting it on
+        // every move fought the window class cursor and made a text box flicker
+        // between the I-beam and the arrow.
+
+        if (!app->tracking_mouse) {
+          TRACKMOUSEEVENT track{};
+          track.cbSize = sizeof(track);
+          track.dwFlags = TME_LEAVE;
+          track.hwndTrack = window;
+          if (TrackMouseEvent(&track)) {
+            app->tracking_mouse = true;
+          }
+        }
+      }
+      return 0;
+    case WM_MOUSELEAVE:
+      if (app != nullptr) {
+        app->tracking_mouse = false;
+        app->hot_field = Field::count;
+        app->hot_nav = -1;
+        app->hot_db_field = -1;
+        app->hot_table = -1;
+        app->save_hot = false;
+        app->reload_hot = false;
+        app->connect_hot = false;
+        app->insert_hot = false;
+        app->maint_hot = -1;
+        InvalidateRect(window, nullptr, FALSE);
+      }
+      return 0;
+    case WM_SETCURSOR:
+      // The pointer shape is decided here, once per hover, instead of on every
+      // mouse move: an I-beam over a text box, the arrow everywhere else.
+      if (app != nullptr && LOWORD(lparam) == HTCLIENT) {
+        const D2D1_SIZE_F size = client_size(*app);
+        Field field = Field::count;
+        const bool over_text =
+            app->page == Page::configuration
+                ? field_at(*app, size, app->last_cursor, field)
+                : (app->page == Page::database && db_field_at(size, app->last_cursor) >= 0);
+        SetCursor(LoadCursorW(nullptr, over_text ? IDC_IBEAM : IDC_ARROW));
+        return TRUE;
+      }
+      break;
+    case WM_LBUTTONDOWN:
+      if (app != nullptr) {
+        if (GetFocus() != window) {
+          SetFocus(window);
+        }
+        const D2D1_POINT_2F cursor = mouse_point(*app, lparam);
+        const D2D1_SIZE_F size = client_size(*app);
+        if (!chrome_click(*app, cursor, size)) {
+          Field field = Field::count;
+          if (app->page == Page::configuration &&
+              field_at(*app, size, cursor, field)) {
+            const bool same_field = app->focused == field;
+            if (!same_field) {
+              focus_field(*app, field);
+            }
+            // The press sets the caret; a drag from here extends it. Pressing in the
+            // field that already has focus behaves the same way, which matches a
+            // native edit control closely enough for a configuration form.
+            for (std::size_t row = 0; row < kFormRows.size(); ++row) {
+              const RowBoxes boxes = row_boxes(*app, size, row);
+              if (kFormRows[row].left == field && inside(cursor, boxes.left)) {
+                place_caret(*app, caret_for_click(*app, field, boxes.left, cursor.x));
+              } else if (kFormRows[row].right == field && inside(cursor, boxes.right)) {
+                place_caret(*app, caret_for_click(*app, field, boxes.right, cursor.x));
+              }
+            }
+            // A press starts a potential drag selection.
+            app->selecting = true;
+            SetCapture(window);
+          } else if (app->page == Page::configuration) {
+            app->focused = Field::count;
+          }
+        }
+        InvalidateRect(window, nullptr, FALSE);
+      }
+      return 0;
+    case WM_LBUTTONUP:
+      if (app != nullptr) {
+        const bool was_dragging = app->selecting || app->table_drag || app->grid_drag;
+        app->selecting = false;
+        app->table_drag = false;
+        app->grid_drag = false;
+        if (was_dragging && GetCapture() == window) {
+          ReleaseCapture();
+        }
+        if (was_dragging) {
+          InvalidateRect(window, nullptr, FALSE);
+        }
+      }
+      return 0;
+    case WM_CAPTURECHANGED:
+      // Something else took the pointer. Drop the drag flags, or the next move
+      // would keep scrolling a bar the operator is no longer holding.
+      if (app != nullptr) {
+        app->selecting = false;
+        app->table_drag = false;
+        app->grid_drag = false;
+      }
+      return 0;
+    default:
+      break;
+  }
+  return DefWindowProcW(window, message, wparam, lparam);
+}
+
+}  // namespace
+
+int replace::editor::run_editor(HINSTANCE instance, int show_command, EditorOptions options) {
+  // Declared before the class is registered so the first frame is already at the
+  // real monitor DPI (PRD D-25).
+  enable_per_monitor_dpi();
+
+  App app;
+  app.options = std::move(options);
+  app.form = ConfigForm{};
+  app.saved = app.form;
+
+  // Read the file before the window exists, so the first frame is never empty and
+  // a rejected document is reported rather than silently starting blank.
+  if (std::error_code code; std::filesystem::exists(app.options.config_path, code)) {
+    try {
+      const auto configuration =
+          replace::common::config::load_config(app.options.config_path);
+      app.form = ConfigForm::from_config(configuration);
+      app.saved = app.form;
+      set_status(app, false, "Loaded " + app.options.config_path.string() + ".");
+    } catch (const replace::common::config::ConfigError& error) {
+      set_status(app, true, std::string("Cannot load: ") + error.what());
+    }
+  } else {
+    set_status(app, true, "No configuration yet: fill in the form, then Save.");
+  }
+  if (!app.options.startup_note.empty()) {
+    set_status(app, true, app.options.startup_note);
+  }
+
+  // The database page starts on the server the configuration names, so the
+  // operator does not retype what is already in the file.
+  seed_database_inputs(app);
+
+  WNDCLASSEXW window_class{};
+  window_class.cbSize = sizeof(WNDCLASSEXW);
+  window_class.style = CS_HREDRAW | CS_VREDRAW;
+  window_class.lpfnWndProc = window_proc;
+  window_class.hInstance = instance;
+  window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  window_class.lpszClassName = kWindowClass;
+
+  if (RegisterClassExW(&window_class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+    return 1;
+  }
+
+  // The initial size is a 96 DPI logical size and is scaled to the system DPI, so
+  // it means the same window on a 100 % and a 150 % display.
+  const UINT system_dpi = GetDpiForSystem();
+  const float initial_scale =
+      (system_dpi == 0 ? 96.0F : static_cast<float>(system_dpi)) / 96.0F;
+  app.window = CreateWindowExW(0, kWindowClass, kWindowTitle, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+                               CW_USEDEFAULT, static_cast<int>(1120.0F * initial_scale),
+                               static_cast<int>(780.0F * initial_scale), nullptr, nullptr, instance,
+                               &app);
+  if (app.window == nullptr) {
+    UnregisterClassW(kWindowClass, instance);
+    return 1;
+  }
+
+  ShowWindow(app.window, show_command);
+  UpdateWindow(app.window);
+
+  MSG message{};
+  while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+    TranslateMessage(&message);
+    DispatchMessageW(&message);
+  }
+
+  UnregisterClassW(kWindowClass, instance);
+  return static_cast<int>(message.wParam);
+}
