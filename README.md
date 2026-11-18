@@ -160,15 +160,19 @@ build\msvc-debug\Debug\GenZCert.exe
 - The window opens on the live topology; if startup fails the demo map stays and
   the log panel shows the reason.
 - Layout: tab strip (`Application`, `Server`, `Setting`,
-  `CERTIFICATION / CLUSTER CONTROL`, `Reload`), sampling strip (body and cord
+  `CERTIFICATION / CLUSTER CONTROL`, `Reload`, theme switch), sampling strip (body and cord
   counters, one sample per second on a fixed 120 ceiling), dotted map, zoom pill, and
-  a log panel that mirrors every log line the process writes. All five tabs are the
+  a log panel that mirrors every log line the process writes. All six tabs are the
   same flat text entry, with the active one highlighted. `Setting` opens
   `GenZCertConfigEditor.exe` from the binary's folder, or brings the editor that is
   already running to the front instead of starting a second copy (PRD D-26).
   `Reload` (or `F5`) re-reads `Config/Certification.json` and the nine certification
   tables and republishes the graph without restarting the process; the previous
   graph stays in service if the reload fails (PRD D-28).
+- The window opens dark. The last tab entry switches the whole palette and the window
+  frame to the light theme and back, and its label names the theme it switches to
+  (`Light` while dark). The choice lasts for the session and is not written to the
+  configuration file (PRD D-37).
 - Per-monitor DPI aware: the window size, strips, and map are scaled from logical
   units, so the layout stays crisp and clickable when Windows scales the display
   (PRD D-26).
@@ -221,6 +225,9 @@ build\msvc-debug\Debug\GenZCertConfigEditor.exe
   `WM_CLOSE`, ending the process only if it does not exit within three seconds) and
   launches it again. Only this folder's `GenZCert.exe` is touched, so another copy
   elsewhere is left alone (PRD D-32).
+- Left of it, a `Light theme` / `Dark theme` button switches the editor's palette and
+  its window frame; it reads `Dark theme` while dark and opens dark, and the choice
+  lasts for the session only (PRD D-37).
 - Resolves `Config/Certification.json` against the working directory, the same rule
   `GenZCert.exe` uses, and prints the resolved path under the page title.
 - The form holds all nine fields: certification connection string and its ODBC

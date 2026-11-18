@@ -1,4 +1,4 @@
-#define WIN32_LEAN_AND_MEAN
+﻿#define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "editor/editor_window.hpp"
 
@@ -87,28 +87,43 @@ constexpr std::array<FormRow, 7> kFormRows{{
   return D2D1::ColorF(value, alpha);
 }
 
-/// Dark theme, applied by swapping these values. The names describe the role, so
-/// a reading of the drawing code does not have to change with the theme.
-namespace palette {
-constexpr std::uint32_t background = 0x14171B;
-constexpr std::uint32_t sidebar = 0x1A1E24;
-constexpr std::uint32_t card = 0x21262D;
-constexpr std::uint32_t border = 0x2E353D;
-constexpr std::uint32_t border_strong = 0x414A55;
-constexpr std::uint32_t text = 0xE6EAEF;
-constexpr std::uint32_t muted = 0x9AA4B0;
-constexpr std::uint32_t faint = 0x6E7885;
-constexpr std::uint32_t accent = 0x4D93FF;
-constexpr std::uint32_t accent_soft = 0x243349;
-constexpr std::uint32_t accent_hover = 0x6BA6FF;
-constexpr std::uint32_t danger = 0xE06A5A;
-constexpr std::uint32_t grid_header = 0x272D35;
-/// A disabled control's fill, and the hover tint of a secondary button.
-constexpr std::uint32_t disabled_fill = 0x272D35;
-constexpr std::uint32_t secondary_hover = 0x2A313A;
-/// Label on an accent-filled control.
-constexpr std::uint32_t on_accent = 0xFFFFFF;
-}  // namespace palette
+/// One complete theme. The names describe the role, so the drawing code reads the
+/// same names whatever theme is active and the choice is made in `palette`, not at
+/// each call site. The values match the dashboard's palettes so the two windows
+/// read as one product.
+struct Palette final {
+  std::uint32_t background;
+  std::uint32_t sidebar;
+  std::uint32_t card;
+  std::uint32_t border;
+  std::uint32_t border_strong;
+  std::uint32_t text;
+  std::uint32_t muted;
+  std::uint32_t faint;
+  std::uint32_t accent;
+  std::uint32_t accent_soft;
+  std::uint32_t accent_hover;
+  std::uint32_t danger;
+  std::uint32_t grid_header;
+  /// A disabled control's fill, and the hover tint of a secondary button.
+  std::uint32_t disabled_fill;
+  std::uint32_t secondary_hover;
+  /// Label on an accent-filled control.
+  std::uint32_t on_accent;
+};
+
+constexpr Palette kDarkPalette{
+    0x14171B, 0x1A1E24, 0x21262D, 0x2E353D, 0x414A55, 0xE6EAEF, 0x9AA4B0, 0x6E7885,
+    0x4D93FF, 0x243349, 0x6BA6FF, 0xE06A5A, 0x272D35, 0x272D35, 0x2A313A, 0xFFFFFF,
+};
+
+/// The light set keeps the same relationships the dark set has: a raised surface is
+/// one step lighter than the page in dark and one step darker in light, text is the
+/// opposite end of the ramp, and the accent darkens so it stays legible on white.
+constexpr Palette kLightPalette{
+    0xF4F6F9, 0xFFFFFF, 0xFFFFFF, 0xD8DEE6, 0xB4BECB, 0x1B2029, 0x5A6675, 0x8894A3,
+    0x2F6FDB, 0xDDE9FB, 0x1F5FC8, 0xB03A28, 0xEDF1F6, 0xEDF1F6, 0xEDF1F6, 0xFFFFFF,
+};
 
 /// Declares this process DPI aware, once, before any window exists. Without it the
 /// system reports 96 DPI for a scaled display and then bitmap-stretches the
@@ -141,6 +156,10 @@ struct App final {
   EditorOptions options;
 
   Page page = Page::configuration;
+
+  /// Active theme. Dark is the default look; the header's theme button switches it
+  /// and the window chrome follows, so the caption never disagrees with the content.
+  bool dark_theme = true;
 
   ConfigForm form;
   ConfigForm saved;
@@ -211,6 +230,8 @@ struct App final {
   bool connect_hot = false;
   /// True while the server button is under the pointer.
   bool server_hot = false;
+  /// True while the theme switch is under the pointer.
+  bool theme_hot = false;
   /// True while a `GenZCert.exe` from this editor's folder is running. Kept fresh
   /// by `kServerTimer` so the header button reads `Start` or `Restart`.
   bool server_running = false;
@@ -260,6 +281,11 @@ struct App final {
 /// The focused field's selected range. Defined with the input helpers below and
 /// declared here so `draw_field` can paint the selection.
 [[nodiscard]] Selection selection_of(const App& app);
+
+/// The theme in force. One window, one UI thread, so the choice needs no lock.
+[[nodiscard]] const Palette& palette(const App& app) {
+  return app.dark_theme ? kDarkPalette : kLightPalette;
+}
 
 // Helpers shared between the table loader, the drawing code and the click
 // handler. Declared here because the loader runs before the drawing block.
@@ -452,9 +478,10 @@ struct RowBoxes final {
 }
 
 /// Action buttons in the content header: `Reload` then `Save` for the form page,
-/// `Connect` for the database page, and the server button to their left on both
-/// pages. Returned in draw order.
+/// `Connect` for the database page, the server button to their left on both pages,
+/// and the theme switch at the far left. Returned in draw order.
 struct HeaderButtons final {
+  D2D1_RECT_F theme{};
   D2D1_RECT_F server{};
   D2D1_RECT_F secondary{};
   D2D1_RECT_F primary{};
@@ -480,6 +507,11 @@ struct HeaderButtons final {
   constexpr float kServerWidth = 136.0F;
   buttons.server = D2D1::RectF(leftmost - kGap - kServerWidth, top, leftmost - kGap,
                                top + kButtonHeight);
+  // Fixed width for both `Light theme` and `Dark theme`, so the rest of the row
+  // stays put when the theme changes and the title's clip does not jump.
+  constexpr float kThemeWidth = 104.0F;
+  buttons.theme = D2D1::RectF(buttons.server.left - kGap - kThemeWidth, top,
+                              buttons.server.left - kGap, top + kButtonHeight);
   return buttons;
 }
 
@@ -830,7 +862,7 @@ void discard_device_resources(App& app) {
     app.target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
   }
   if (!app.solid) {
-    if (FAILED(app.target->CreateSolidColorBrush(rgb(palette::text), app.solid.GetAddressOf()))) {
+    if (FAILED(app.target->CreateSolidColorBrush(rgb(palette(app).text), app.solid.GetAddressOf()))) {
       return false;
     }
   }
@@ -1602,17 +1634,17 @@ void toggle_database(App& app) {
 // ---------------------------------------------------------------------------
 
 void draw_sidebar(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
-  app.solid->SetColor(rgb(palette::sidebar));
+  app.solid->SetColor(rgb(palette(app).sidebar));
   target.FillRectangle(D2D1::RectF(0.0F, 0.0F, kSidebarWidth, size.height), app.solid.Get());
-  app.solid->SetColor(rgb(palette::border));
+  app.solid->SetColor(rgb(palette(app).border));
   target.FillRectangle(D2D1::RectF(kSidebarWidth - 1.0F, 0.0F, kSidebarWidth, size.height),
                        app.solid.Get());
 
   // Wordmark and version.
-  app.solid->SetColor(rgb(palette::text));
+  app.solid->SetColor(rgb(palette(app).text));
   draw_text(target, L"GenZCert", app.fmt_title.Get(),
             D2D1::RectF(16.0F, 18.0F, kSidebarWidth - 16.0F, 44.0F), app.solid.Get());
-  app.solid->SetColor(rgb(palette::faint));
+  app.solid->SetColor(rgb(palette(app).faint));
   draw_text(target, widen_utf8(app.options.version), app.fmt_status.Get(),
             D2D1::RectF(16.0F, 44.0F, kSidebarWidth - 16.0F, 58.0F), app.solid.Get());
 
@@ -1622,15 +1654,15 @@ void draw_sidebar(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     const bool active = static_cast<std::size_t>(app.page) == index;
     const bool hot = app.hot_nav == static_cast<int>(index);
     if (active) {
-      app.solid->SetColor(rgb(palette::accent_soft));
+      app.solid->SetColor(rgb(palette(app).accent_soft));
       target.FillRoundedRectangle(D2D1::RoundedRect(box, 6.0F, 6.0F), app.solid.Get());
     } else if (hot) {
-      app.solid->SetColor(rgb(palette::border, 0.7F));
+      app.solid->SetColor(rgb(palette(app).border, 0.7F));
       target.FillRoundedRectangle(D2D1::RoundedRect(box, 6.0F, 6.0F), app.solid.Get());
     }
     if (active) {
       // A left rail marks the active page without a second colour.
-      app.solid->SetColor(rgb(palette::accent));
+      app.solid->SetColor(rgb(palette(app).accent));
       target.FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(box.left + 6.0F,
                                                                 box.top + 9.0F,
                                                                 box.left + 9.0F,
@@ -1638,14 +1670,14 @@ void draw_sidebar(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
                                                     1.5F, 1.5F),
                                   app.solid.Get());
     }
-    app.solid->SetColor(active ? rgb(palette::accent) : rgb(palette::text));
+    app.solid->SetColor(active ? rgb(palette(app).accent) : rgb(palette(app).text));
     draw_text(target, kPages[index], app.fmt_nav.Get(),
               D2D1::RectF(box.left + 18.0F, box.top, box.right - 10.0F, box.bottom),
               app.solid.Get());
   }
 
   // Footer hint, kept short because the sidebar is narrow.
-  app.solid->SetColor(rgb(palette::faint));
+  app.solid->SetColor(rgb(palette(app).faint));
   draw_text(target, L"Ctrl+S saves \x00B7  Tab moves", app.fmt_subtitle.Get(),
             D2D1::RectF(16.0F, size.height - kStatusHeight - 46.0F, kSidebarWidth - 16.0F,
                         size.height - kStatusHeight - 20.0F),
@@ -1654,16 +1686,16 @@ void draw_sidebar(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
 
 void draw_button(App& app, ID2D1RenderTarget& target, const D2D1_RECT_F& box,
                  std::wstring_view label, bool primary, bool hot, bool enabled) {
-  const std::uint32_t fill = !enabled ? palette::disabled_fill
-                                      : primary ? (hot ? palette::accent_hover : palette::accent)
-                                                : (hot ? palette::secondary_hover : palette::card);
+  const std::uint32_t fill = !enabled ? palette(app).disabled_fill
+                                      : primary ? (hot ? palette(app).accent_hover : palette(app).accent)
+                                                : (hot ? palette(app).secondary_hover : palette(app).card);
   app.solid->SetColor(rgb(fill));
   target.FillRoundedRectangle(D2D1::RoundedRect(box, 6.0F, 6.0F), app.solid.Get());
-  app.solid->SetColor(primary && enabled ? rgb(palette::accent)
-                                         : rgb(enabled ? palette::border_strong : palette::border));
+  app.solid->SetColor(primary && enabled ? rgb(palette(app).accent)
+                                         : rgb(enabled ? palette(app).border_strong : palette(app).border));
   target.DrawRoundedRectangle(D2D1::RoundedRect(box, 6.0F, 6.0F), app.solid.Get(), 1.0F);
-  app.solid->SetColor(!enabled ? rgb(palette::faint)
-                               : primary ? rgb(palette::on_accent) : rgb(palette::text));
+  app.solid->SetColor(!enabled ? rgb(palette(app).faint)
+                               : primary ? rgb(palette(app).on_accent) : rgb(palette(app).text));
   const std::wstring text(label);
   draw_text(target, text, app.fmt_button.Get(), box, app.solid.Get());
 }
@@ -1676,9 +1708,9 @@ void draw_scrollbar(App& app, ID2D1RenderTarget& target, const D2D1_RECT_F& trac
     return;
   }
   const float radius = kScrollbarWidth / 2.0F;
-  app.solid->SetColor(rgb(palette::border));
+  app.solid->SetColor(rgb(palette(app).border));
   target.FillRoundedRectangle(D2D1::RoundedRect(track, radius, radius), app.solid.Get());
-  app.solid->SetColor(rgb(palette::muted));
+  app.solid->SetColor(rgb(palette(app).muted));
   target.FillRoundedRectangle(
       D2D1::RoundedRect(scrollbar_thumb_rect(track, offset, limit), radius, radius),
       app.solid.Get());
@@ -1688,11 +1720,12 @@ void draw_header(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   const D2D1_RECT_F content = content_rect(size);
   const bool database_page = app.page == Page::database;
   const HeaderButtons buttons = header_buttons(size, !database_page);
-  // The title and subtitle stop where the button row begins, so a long
-  // configuration path is clipped by the row instead of running under it.
-  const float text_right = buttons.server.left - 12.0F;
+  // The title and subtitle stop where the button row begins, which is now the theme
+  // switch at the row's left end, so a long configuration path is clipped by the
+  // row instead of running under it.
+  const float text_right = buttons.theme.left - 12.0F;
 
-  app.solid->SetColor(rgb(palette::text));
+  app.solid->SetColor(rgb(palette(app).text));
   draw_text(target,
             database_page ? L"Certification database" : L"Configuration",
             app.fmt_title.Get(),
@@ -1707,7 +1740,7 @@ void draw_header(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
                            : std::string("Enter the instance and the database, then press "
                                          "Connect."))
           : widen_utf8(app.options.config_path.string());
-  app.solid->SetColor(rgb(palette::muted));
+  app.solid->SetColor(rgb(palette(app).muted));
   draw_text(target, subtitle, app.fmt_subtitle.Get(),
             D2D1::RectF(content.left + 26.0F, content.top + 54.0F, text_right,
                         content.top + 74.0F),
@@ -1715,6 +1748,8 @@ void draw_header(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
 
   // One button on both pages: it starts the server when nothing runs from this
   // folder, and restarts it when the server is up.
+  draw_button(app, target, buttons.theme, app.dark_theme ? L"Light theme" : L"Dark theme",
+              false, app.theme_hot, true);
   draw_button(app, target, buttons.server,
               app.server_running ? L"Restart GenZCert.exe" : L"Start GenZCert.exe", false,
               app.server_hot, true);
@@ -1757,24 +1792,24 @@ void draw_field(App& app, ID2D1RenderTarget& target, Field field, const D2D1_REC
   const bool failed = app.error_field == field;
   const bool hot = app.hot_field == field;
 
-  std::uint32_t border = palette::border_strong;
-  std::uint32_t fill = palette::card;
+  std::uint32_t border = palette(app).border_strong;
+  std::uint32_t fill = palette(app).card;
   if (failed) {
-    border = palette::danger;
+    border = palette(app).danger;
   } else if (focused) {
-    border = palette::accent;
+    border = palette(app).accent;
   } else if (hot) {
     // A light accent lift on hover. The old darker grey border read as a
     // rendering glitch: the box changed shade the moment the pointer crossed it
     // and looked broken rather than interactive.
-    border = palette::accent;
-    fill = palette::accent_soft;
+    border = palette(app).accent;
+    fill = palette(app).accent_soft;
   }
   app.solid->SetColor(rgb(fill));
   target.FillRoundedRectangle(D2D1::RoundedRect(box, 5.0F, 5.0F), app.solid.Get());
   // A focused field gets a second inset ring, the usual focus affordance.
   if (focused) {
-    app.solid->SetColor(rgb(palette::accent, 0.22F));
+    app.solid->SetColor(rgb(palette(app).accent, 0.22F));
     target.DrawRoundedRectangle(D2D1::RoundedRect(
                                     D2D1::RectF(box.left - 2.0F, box.top - 2.0F,
                                                 box.right + 2.0F, box.bottom + 2.0F),
@@ -1797,17 +1832,17 @@ void draw_field(App& app, ID2D1RenderTarget& target, Field field, const D2D1_REC
     const float end = prefix_width(app, wide, selection.end, text_box.left);
     // A selection that reaches past the last glyph still needs a visible sliver.
     const float right = std::min(std::max(end, begin + 1.0F), box.right - 2.0F);
-    app.solid->SetColor(rgb(palette::accent, 0.28F));
+    app.solid->SetColor(rgb(palette(app).accent, 0.28F));
     target.FillRectangle(D2D1::RectF(std::min(begin, box.right - 2.0F), box.top + 5.0F,
                                      right, box.bottom - 5.0F),
                          app.solid.Get());
   }
 
   if (value.empty()) {
-    app.solid->SetColor(rgb(palette::faint));
+    app.solid->SetColor(rgb(palette(app).faint));
     draw_text(target, field_hint(field), app.fmt_field.Get(), text_box, app.solid.Get());
   } else {
-    app.solid->SetColor(rgb(palette::text));
+    app.solid->SetColor(rgb(palette(app).text));
     // Password-bearing strings are shown as typed: this is the operator's own
     // configuration file, and hiding them would make a typo impossible to spot.
     draw_text(target, wide, app.fmt_field.Get(), text_box, app.solid.Get());
@@ -1817,14 +1852,14 @@ void draw_field(App& app, ID2D1RenderTarget& target, Field field, const D2D1_REC
     const std::size_t position = std::min(app.caret, wide.size());
     const float caret_x =
         std::min(prefix_width(app, wide, position, text_box.left), text_box.right - 1.0F);
-    app.solid->SetColor(rgb(palette::accent));
+    app.solid->SetColor(rgb(palette(app).accent));
     target.FillRectangle(D2D1::RectF(caret_x, box.top + 7.0F, caret_x + 1.0F,
                                      box.bottom - 7.0F),
                          app.solid.Get());
   }
 
   if (failed) {
-    app.solid->SetColor(rgb(palette::danger));
+    app.solid->SetColor(rgb(palette(app).danger));
     draw_text(target, L"required", app.fmt_subtitle.Get(),
               D2D1::RectF(box.right - 70.0F, box.top - kLabelHeight, box.right, box.top),
               app.solid.Get());
@@ -1833,9 +1868,9 @@ void draw_field(App& app, ID2D1RenderTarget& target, Field field, const D2D1_REC
 
 void draw_form(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   const D2D1_RECT_F card = card_rect(size);
-  app.solid->SetColor(rgb(palette::card));
+  app.solid->SetColor(rgb(palette(app).card));
   target.FillRoundedRectangle(D2D1::RoundedRect(card, 8.0F, 8.0F), app.solid.Get());
-  app.solid->SetColor(rgb(palette::border));
+  app.solid->SetColor(rgb(palette(app).border));
   target.DrawRoundedRectangle(D2D1::RoundedRect(card, 8.0F, 8.0F), app.solid.Get(), 1.0F);
 
   target.PushAxisAlignedClip(card, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -1845,12 +1880,12 @@ void draw_form(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
       continue;
     }
     if (kFormRows[index].section) {
-      app.solid->SetColor(rgb(palette::border));
+      app.solid->SetColor(rgb(palette(app).border));
       const float y = boxes.label.top - kSectionGap * 0.5F;
       target.FillRectangle(D2D1::RectF(boxes.label.left, y, boxes.label.right, y + 1.0F),
                            app.solid.Get());
     }
-    app.solid->SetColor(rgb(palette::muted));
+    app.solid->SetColor(rgb(palette(app).muted));
     draw_text(target, field_label(kFormRows[index].left), app.fmt_label.Get(), boxes.label,
               app.solid.Get());
     draw_field(app, target, kFormRows[index].left, boxes.left);
@@ -1866,7 +1901,7 @@ void draw_form(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   // An empty form explains itself rather than looking broken.
   if (app.form.certification_connection_string.empty() &&
       app.form.billing_connection_string.empty()) {
-    app.solid->SetColor(rgb(palette::faint));
+    app.solid->SetColor(rgb(palette(app).faint));
     draw_text(target, L"Fill in both connection strings, then Save.",
               app.fmt_status.Get(),
               D2D1::RectF(card.left + kPadding, card.bottom - 30.0F, card.right - kPadding,
@@ -2013,12 +2048,12 @@ void draw_db_field(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size, int in
   const bool focused = app.page == Page::database && app.db_field == index;
   const bool hot = focused || app.hot_db_field == index;
 
-  app.solid->SetColor(rgb(palette::muted));
+  app.solid->SetColor(rgb(palette(app).muted));
   draw_text(target, db_field_label(index), app.fmt_label.Get(), label, app.solid.Get());
 
-  app.solid->SetColor(rgb(hot && !focused ? palette::accent_soft : palette::card));
+  app.solid->SetColor(rgb(hot && !focused ? palette(app).accent_soft : palette(app).card));
   target.FillRoundedRectangle(D2D1::RoundedRect(box, 5.0F, 5.0F), app.solid.Get());
-  app.solid->SetColor(rgb(focused || hot ? palette::accent : palette::border_strong));
+  app.solid->SetColor(rgb(focused || hot ? palette(app).accent : palette(app).border_strong));
   target.DrawRoundedRectangle(D2D1::RoundedRect(box, 5.0F, 5.0F), app.solid.Get(), 1.0F);
 
   const D2D1_RECT_F text_box =
@@ -2030,10 +2065,10 @@ void draw_db_field(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size, int in
   }
 
   if (text.empty()) {
-    app.solid->SetColor(rgb(palette::faint));
+    app.solid->SetColor(rgb(palette(app).faint));
     draw_text(target, db_field_label(index), app.fmt_field.Get(), text_box, app.solid.Get());
   } else {
-    app.solid->SetColor(rgb(palette::text));
+    app.solid->SetColor(rgb(palette(app).text));
     draw_text(target, text, app.fmt_field.Get(), text_box, app.solid.Get());
   }
 
@@ -2043,7 +2078,7 @@ void draw_db_field(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size, int in
     const std::size_t position = std::min(app.db_caret, text.size());
     const float caret_x =
         std::min(prefix_width(app, text, position, text_box.left), text_box.right - 1.0F);
-    app.solid->SetColor(rgb(palette::accent));
+    app.solid->SetColor(rgb(palette(app).accent));
     target.FillRectangle(
         D2D1::RectF(caret_x, box.top + 7.0F, caret_x + 1.0F, box.bottom - 7.0F),
         app.solid.Get());
@@ -2060,11 +2095,11 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   }
   const D2D1_RECT_F content = content_rect(size);
   const float divider = maintenance_divider_top(size);
-  app.solid->SetColor(rgb(palette::border));
+  app.solid->SetColor(rgb(palette(app).border));
   target.FillRectangle(
       D2D1::RectF(content.left + 26.0F, divider, content.right - 26.0F, divider + 1.0F),
       app.solid.Get());
-  app.solid->SetColor(rgb(palette::muted));
+  app.solid->SetColor(rgb(palette(app).muted));
   draw_text(target, L"SHARD MAINTENANCE \x2014 stored procedures", app.fmt_grid_head.Get(),
             D2D1::RectF(content.left + 26.0F, divider + 5.0F, content.right - 26.0F,
                         divider + 23.0F),
@@ -2084,12 +2119,12 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   // The note under the title already says why the button is inert, so the block
   // does not draw a second hint over the table list.
   const D2D1_RECT_F list = table_list_rect(size);
-  app.solid->SetColor(rgb(palette::card));
+  app.solid->SetColor(rgb(palette(app).card));
   target.FillRoundedRectangle(D2D1::RoundedRect(list, 8.0F, 8.0F), app.solid.Get());
-  app.solid->SetColor(rgb(palette::border));
+  app.solid->SetColor(rgb(palette(app).border));
   target.DrawRoundedRectangle(D2D1::RoundedRect(list, 8.0F, 8.0F), app.solid.Get(), 1.0F);
 
-  app.solid->SetColor(rgb(palette::muted));
+  app.solid->SetColor(rgb(palette(app).muted));
   draw_text(target, L"TABLES", app.fmt_grid_head.Get(),
             D2D1::RectF(list.left + 14.0F, list.top + 12.0F, list.right - 14.0F,
                         list.top + 30.0F),
@@ -2114,14 +2149,14 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     const bool enabled = app.connected;
     const bool hot = enabled && app.hot_table == static_cast<int>(index);
     if (active && enabled) {
-      app.solid->SetColor(rgb(palette::accent_soft));
+      app.solid->SetColor(rgb(palette(app).accent_soft));
       target.FillRoundedRectangle(D2D1::RoundedRect(row, 5.0F, 5.0F), app.solid.Get());
     } else if (hot) {
-      app.solid->SetColor(rgb(palette::background));
+      app.solid->SetColor(rgb(palette(app).background));
       target.FillRoundedRectangle(D2D1::RoundedRect(row, 5.0F, 5.0F), app.solid.Get());
     }
-    app.solid->SetColor(!enabled ? rgb(palette::faint)
-                                 : active ? rgb(palette::accent) : rgb(palette::text));
+    app.solid->SetColor(!enabled ? rgb(palette(app).faint)
+                                 : active ? rgb(palette(app).accent) : rgb(palette(app).text));
     draw_text(target, widen_utf8(tables[index]), app.fmt_nav.Get(),
               D2D1::RectF(row.left + 10.0F, row.top, row.right - 8.0F, row.bottom),
               app.solid.Get());
@@ -2134,13 +2169,13 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
                  table_scroll_limit(size, tables.size()));
 
   const D2D1_RECT_F area = grid_area(size);
-  app.solid->SetColor(rgb(palette::card));
+  app.solid->SetColor(rgb(palette(app).card));
   target.FillRoundedRectangle(D2D1::RoundedRect(area, 8.0F, 8.0F), app.solid.Get());
-  app.solid->SetColor(rgb(palette::border));
+  app.solid->SetColor(rgb(palette(app).border));
   target.DrawRoundedRectangle(D2D1::RoundedRect(area, 8.0F, 8.0F), app.solid.Get(), 1.0F);
 
   if (app.table.columns.empty()) {
-    app.solid->SetColor(rgb(palette::faint));
+    app.solid->SetColor(rgb(palette(app).faint));
     draw_text(target,
               app.database ? L"Choose a table on the left."
                            : L"Press Connect, then choose a table.",
@@ -2159,14 +2194,14 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   target.PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
   // Header band, then striped rows.
-  app.solid->SetColor(rgb(palette::grid_header));
+  app.solid->SetColor(rgb(palette(app).grid_header));
   target.FillRectangle(D2D1::RectF(area.left, area.top, area.right,
                                    area.top + kGridHeaderHeight),
                        app.solid.Get());
 
   float x = area.left + 8.0F - app.grid_scroll;
   for (std::size_t column = 0; column < columns; ++column) {
-    app.solid->SetColor(rgb(palette::muted));
+    app.solid->SetColor(rgb(palette(app).muted));
     draw_text(target, widen_utf8(app.table.columns[column]), app.fmt_grid_head.Get(),
               D2D1::RectF(x + 8.0F, area.top, x + widths[column] - 6.0F,
                           area.top + kGridHeaderHeight),
@@ -2188,11 +2223,11 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     const bool editing_row = app.grid_row == static_cast<int>(index);
     const bool pending = app.pending_row == static_cast<int>(index);
     if (editing_row || pending) {
-      app.solid->SetColor(rgb(palette::accent_soft));
+      app.solid->SetColor(rgb(palette(app).accent_soft));
       target.FillRectangle(D2D1::RectF(area.left, y, area.right, y + kGridRowHeight),
                            app.solid.Get());
     } else if (index % 2 == 1) {
-      app.solid->SetColor(rgb(palette::background, 0.6F));
+      app.solid->SetColor(rgb(palette(app).background, 0.6F));
       target.FillRectangle(D2D1::RectF(area.left, y, area.right, y + kGridRowHeight),
                            app.solid.Get());
     }
@@ -2204,11 +2239,11 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
       if (editing_row && app.grid_column == static_cast<int>(column)) {
         // The edited cell shows the draft text over a white box, so the operator
         // sees exactly what will be written.
-        app.solid->SetColor(rgb(palette::card));
+        app.solid->SetColor(rgb(palette(app).card));
         target.FillRectangle(cell, app.solid.Get());
-        app.solid->SetColor(rgb(palette::accent));
+        app.solid->SetColor(rgb(palette(app).accent));
         target.DrawRectangle(cell, app.solid.Get(), 1.0F);
-        app.solid->SetColor(rgb(palette::text));
+        app.solid->SetColor(rgb(palette(app).text));
         draw_text(target, app.grid_edit, app.fmt_grid.Get(),
                   D2D1::RectF(cell.left + 4.0F, cell.top, cell.right - 2.0F, cell.bottom),
                   app.solid.Get());
@@ -2226,12 +2261,12 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
         if (pending && value.empty()) {
           // An empty cell of the new row is left out of the INSERT, so it is
           // shown as such rather than as an empty string.
-          app.solid->SetColor(rgb(palette::faint));
+          app.solid->SetColor(rgb(palette(app).faint));
           draw_text(target, L"omit", app.fmt_grid.Get(),
                     D2D1::RectF(cell.left + 4.0F, cell.top, cell.right, cell.bottom),
                     app.solid.Get());
         } else {
-          app.solid->SetColor(value == "NULL" ? rgb(palette::faint) : rgb(palette::text));
+          app.solid->SetColor(value == "NULL" ? rgb(palette(app).faint) : rgb(palette(app).text));
           draw_text(target, widen_utf8(value), app.fmt_grid.Get(),
                     D2D1::RectF(cell.left + 4.0F, cell.top, cell.right, cell.bottom),
                     app.solid.Get());
@@ -2252,19 +2287,19 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
 
 void draw_status(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   const D2D1_RECT_F bar = status_rect(size);
-  app.solid->SetColor(rgb(palette::card));
+  app.solid->SetColor(rgb(palette(app).card));
   target.FillRectangle(bar, app.solid.Get());
-  app.solid->SetColor(rgb(palette::border));
+  app.solid->SetColor(rgb(palette(app).border));
   target.FillRectangle(D2D1::RectF(bar.left, bar.top, bar.right, bar.top + 1.0F),
                        app.solid.Get());
 
-  app.solid->SetColor(app.status_warning ? rgb(palette::danger) : rgb(palette::muted));
+  app.solid->SetColor(app.status_warning ? rgb(palette(app).danger) : rgb(palette(app).muted));
   draw_text(target, widen_utf8(app.status), app.fmt_status.Get(),
             D2D1::RectF(bar.left + 16.0F, bar.top, bar.right - 220.0F, bar.bottom),
             app.solid.Get());
 
   if (app.page == Page::configuration) {
-    app.solid->SetColor(rgb(form_dirty(app) ? palette::accent : palette::faint));
+    app.solid->SetColor(rgb(form_dirty(app) ? palette(app).accent : palette(app).faint));
     draw_text(target, form_dirty(app) ? L"Unsaved changes" : L"Saved",
               app.fmt_status.Get(),
               D2D1::RectF(bar.right - 200.0F, bar.top, bar.right - 16.0F, bar.bottom),
@@ -2282,7 +2317,7 @@ void paint(App& app) {
   }
   ID2D1RenderTarget& target = *app.target.Get();
   target.BeginDraw();
-  target.Clear(rgb(palette::background));
+  target.Clear(rgb(palette(app).background));
 
   draw_sidebar(app, target, size);
   draw_header(app, target, size);
@@ -2550,20 +2585,38 @@ void move_focus(App& app, bool backwards) {
   return reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
 }
 
-/// Dark window chrome, matching the drawing above. Attribute 20 (dark mode) only
-/// exists on Windows 10 1903+; 19 is the 1809 fallback. Both failures are ignored
-/// because the caption colors below still apply.
-void enable_dark_title_bar(HWND window) {
-  const BOOL dark = TRUE;
-  if (FAILED(DwmSetWindowAttribute(window, 20, &dark, sizeof(dark)))) {
-    DwmSetWindowAttribute(window, 19, &dark, sizeof(dark));
+/// Window chrome that matches the active palette, so the caption never disagrees
+/// with the content. Attribute 20 (dark mode) only exists on Windows 10 1903+; 19 is
+/// the 1809 fallback. Both failures are ignored because the caption colors below
+/// still apply, and 34/35/36 are the Windows 11 border, caption, and text colors.
+void apply_title_bar_theme(HWND window, bool dark) {
+  const BOOL dark_mode = dark ? TRUE : FALSE;
+  if (FAILED(DwmSetWindowAttribute(window, 20, &dark_mode, sizeof(dark_mode)))) {
+    DwmSetWindowAttribute(window, 19, &dark_mode, sizeof(dark_mode));
   }
-  const COLORREF caption = RGB(0x1A, 0x1E, 0x24);
-  const COLORREF text = RGB(0xE6, 0xEA, 0xEF);
-  const COLORREF border = RGB(0x2E, 0x35, 0x3D);
+  const Palette& theme = dark ? kDarkPalette : kLightPalette;
+  const auto channel = [](std::uint32_t value, int shift) {
+    return static_cast<BYTE>((value >> shift) & 0xFFU);
+  };
+  const auto to_color = [&channel](std::uint32_t value) {
+    return RGB(channel(value, 16), channel(value, 8), channel(value, 0));
+  };
+  const COLORREF caption = to_color(theme.sidebar);
+  const COLORREF text = to_color(theme.text);
+  const COLORREF border = to_color(theme.border);
   DwmSetWindowAttribute(window, 35, &caption, sizeof(caption));
   DwmSetWindowAttribute(window, 36, &text, sizeof(text));
   DwmSetWindowAttribute(window, 34, &border, sizeof(border));
+}
+
+/// Switches the palette and repaints. Nothing in this window caches a colour — the
+/// solid brush is reset to `palette(app).text` on every frame that recreates it, and
+/// every drawing function reads the palette itself — so the title bar is the only
+/// state outside the draw pass that has to follow.
+void toggle_theme(App& app) {
+  app.dark_theme = !app.dark_theme;
+  apply_title_bar_theme(app.window, app.dark_theme);
+  InvalidateRect(app.window, nullptr, FALSE);
 }
 
 /// Runs the header buttons and sidebar for one click. Returns true when the click
@@ -2578,9 +2631,13 @@ void enable_dark_title_bar(HWND window) {
     }
   }
 
-  // The server button lives in the header on both pages, so it is tested before
-  // either page's own controls.
+  // The theme switch and the server button live in the header on both pages, so
+  // they are tested before either page's own controls.
   const HeaderButtons header = header_buttons(size, app.page != Page::database);
+  if (inside(cursor, header.theme)) {
+    toggle_theme(app);
+    return true;
+  }
   if (inside(cursor, header.server)) {
     toggle_server(app);
     InvalidateRect(app.window, nullptr, FALSE);
@@ -2708,7 +2765,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       SetTimer(window, kCaretTimer, 530, nullptr);
       SetTimer(window, kServerTimer, 1000, nullptr);
       app->server_running = server_running_now();
-      enable_dark_title_bar(window);
+      apply_title_bar_theme(window, app->dark_theme);
       return 0;
     }
     case WM_DESTROY:
@@ -3156,10 +3213,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         const bool secondary =
             app->page == Page::configuration && inside(cursor, buttons.secondary);
         const bool server = inside(cursor, buttons.server);
+        const bool theme = inside(cursor, buttons.theme);
 
         if (field != app->hot_field || nav != app->hot_nav || table != app->hot_table ||
             save != app->save_hot || secondary != app->reload_hot ||
-            server != app->server_hot || insert != app->insert_hot ||
+            server != app->server_hot || theme != app->theme_hot ||
+            insert != app->insert_hot ||
             maintenance != app->maint_hot || db_hot != app->hot_db_field) {
           app->hot_field = field;
           app->hot_nav = nav;
@@ -3169,6 +3228,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           app->reload_hot = secondary;
           app->connect_hot = save;
           app->server_hot = server;
+          app->theme_hot = theme;
           app->insert_hot = insert;
           app->maint_hot = maintenance;
           InvalidateRect(window, nullptr, FALSE);
@@ -3199,6 +3259,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         app->reload_hot = false;
         app->connect_hot = false;
         app->server_hot = false;
+        app->theme_hot = false;
         app->insert_hot = false;
         app->maint_hot = -1;
         InvalidateRect(window, nullptr, FALSE);
