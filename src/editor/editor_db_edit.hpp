@@ -138,6 +138,11 @@ enum class MaintenanceAction : std::uint8_t {
 /// batch. Exposed so a test can pin the procedure names without a database.
 [[nodiscard]] std::string maintenance_statement(MaintenanceAction action);
 
+/// The procedure name for `action` (`_UpdateAgentCount` and so on). Exposed so the
+/// status bar can name the operation that failed, which the driver message alone
+/// does not say.
+[[nodiscard]] std::string maintenance_action_name(MaintenanceAction action);
+
 /// One request to run a maintenance procedure. Only the fields the action needs
 /// are read; the ranges are validated before the server is asked.
 struct MaintenanceRequest final {

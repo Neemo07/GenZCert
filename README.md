@@ -280,9 +280,12 @@ build\msvc-debug\Debug\GenZCertConfigEditor.exe
   counts, then a table list opens `Module`, `Content`, `Division`, `Farm`,
   `FarmContent`, `Shard`, `ServerMachine`, `ServerBody`, or `ServerCord` as a grid
   (`SELECT TOP 200 *`, `NULL` shown greyed).
-- Click an editable cell to change it: Enter commits, Escape cancels. A
-  confirmation dialog names the table, column, old value, and new value, and the
-  update is a parameterised `UPDATE`. Primary-key columns are read-only, an emptied
+- Click an editable cell to change it: Enter commits, Escape cancels. The cell edits
+  like a text box — click to place the caret, Ctrl+A, Ctrl+C, Ctrl+V, Backspace,
+  Delete, and Shift+arrow/Home/End to select — and a paste replaces the selection
+  instead of appending. A confirmation dialog names the table, column, old value,
+  and new value, and the update is a parameterised `UPDATE`. Primary-key columns are
+  read-only, an emptied
   cell becomes `NULL`, and a row that changed after it was read is refused rather
   than overwritten (PRD D-24). The footer reports the result, including a foreign-key
   violation.
@@ -296,8 +299,9 @@ build\msvc-debug\Debug\GenZCertConfigEditor.exe
   before the call: `_UpdateAgentCount` (1–8 agents), `_UpdateShardMaxUser`
   (shard id 0–32767, 1–32767 users), and `_UpdateShardName` (shard id, 1–32
   characters). Each is sent as `{call [dbo].[_Update…] (?)}` with bound parameters,
-  so nothing typed is spliced into SQL, and the footer names the procedure that ran
-  or the error the server returned (PRD D-27).
+  so nothing typed is spliced into SQL, and the footer names the action and the
+  procedure that ran — `Agent count set to 3. _UpdateAgentCount ran.` — or the same
+  action with the error the server returned (PRD D-27, D-40).
 - The table list and the grid both have a drawn scroll bar: the wheel goes to
   whichever band the pointer is over, a click on the track jumps, and the thumb can
   be dragged. Both bars hide when the content fits (PRD D-29).
@@ -378,12 +382,14 @@ after the release gate.
   covered by the logger test. Not verified: a `GenZCert.exe` certification bind on a
   machine whose `ServerMachine.szPrivateIP` matches its own address, a real SRO
   client, production traffic, and scaled-DPI rendering on a non-100 % display.
-- The three `_Update…` procedures exist only in a database that also has the tables
-  they expect (`_Shard`, `_ServerBody`, `_ServerCord`). The deployed
-  `SRO_CERTIFICATION` carries copies of the procedures that still reference those
-  legacy names, so calling them there fails with `Invalid object name '_Shard'`; the
-  editor reports the server's message and writes nothing. The same procedures work
-  in the legacy `SILKROAD_CERTIFICATION` database, which is where they were verified.
+- The shipped `database/SRO_CERTIFICATION.sql` disagreed with itself until D-40: it
+  created `ServerBody`, `ServerCord`, `Shard`, and six other unprefixed tables, while
+  all twelve of its procedures referenced the underscore-prefixed forms that only
+  exist in `SILKROAD_CERTIFICATION`. The procedure bodies now name the tables the
+  script creates. Corrected bodies were applied to a live `SRO_CERTIFICATION` inside
+  a transaction that was then rolled back, and all three `_Update.` procedures
+  executed without error. A database still holding the earlier copies keeps failing
+  with `Invalid object name` until the script is re-run against it.
 - The dashboard is the MSVC-only window of `GenZCert.exe` and shares its process;
   there is no separate dashboard binary. `GenZCertConfigEditor.exe` is a separate
   MSVC-only window application (PRD D-19, D-23); it starts and restarts `GenZCert.exe`

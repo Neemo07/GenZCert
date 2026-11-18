@@ -208,6 +208,9 @@ struct App final {
   int grid_column = -1;
   std::wstring grid_edit;
   std::size_t grid_caret = 0;
+  /// Selection anchor of the cell draft, the same way the form fields keep one,
+  /// so a paste replaces the selected run instead of appending to it.
+  std::size_t grid_anchor = 0;
   /// Confirmation dialog the operator must answer before a write lands.
   bool confirming_write = false;
   std::string pending_write;
@@ -290,6 +293,10 @@ struct App final {
 [[nodiscard]] const Palette& palette(const App& app) {
   return app.dark_theme ? kDarkPalette : kLightPalette;
 }
+
+/// The cell draft's selected range, declared here because the grid paints it
+/// before the input helpers are defined.
+[[nodiscard]] Selection grid_selection_of(const App& app);
 
 // Helpers shared between the table loader, the drawing code and the click
 // handler. Declared here because the loader runs before the drawing block.
@@ -1272,6 +1279,10 @@ void begin_cell_edit(App& app, int row, int column) {
 
   app.grid_row = row;
   app.grid_column = column;
+  // Editing a cell takes focus away from the connection inputs, so their caret
+  // must not stay armed: leaving `db_field` set let a later Ctrl+V overwrite the
+  // Agent count field while a grid cell was the control on screen.
+  app.db_field = -1;
   app.grid_edit = widen_utf8(app.table.rows[static_cast<std::size_t>(row)]
                                         [static_cast<std::size_t>(column)]);
   // A cell that reads `NULL` starts empty: typing a value replaces the sentinel
@@ -1280,6 +1291,7 @@ void begin_cell_edit(App& app, int row, int column) {
     app.grid_edit.clear();
   }
   app.grid_caret = app.grid_edit.size();
+  app.grid_anchor = app.grid_caret;
 }
 
 void cancel_cell_edit(App& app) {
@@ -1287,6 +1299,7 @@ void cancel_cell_edit(App& app) {
   app.grid_column = -1;
   app.grid_edit.clear();
   app.grid_caret = 0;
+  app.grid_anchor = 0;
 }
 
 /// Values of the row being edited that identify it, in key order.
@@ -1517,7 +1530,14 @@ void run_maintenance_action(App& app, replace::editor::MaintenanceAction action)
 
   replace::editor::MaintenanceRequest request;
   request.action = action;
+  // The procedure call and the sentence the operator reads afterwards. Both name
+  // the action, so the status bar says what changed instead of reporting a generic
+  // "modifications applied" for three different buttons. The name comes from the
+  // engine, so the confirmation, the success line, and the failure line cannot
+  // disagree about which procedure ran.
+  const std::string procedure = replace::editor::maintenance_action_name(action);
   std::string description;
+  std::string outcome;
   switch (action) {
     case replace::editor::MaintenanceAction::agent_count: {
       const int count = parse_count(app.maint_agent_count);
@@ -1526,7 +1546,8 @@ void run_maintenance_action(App& app, replace::editor::MaintenanceAction action)
         return;
       }
       request.agent_count = count;
-      description = "_UpdateAgentCount @count = " + std::to_string(count);
+      description = procedure + " @count = " + std::to_string(count);
+      outcome = "Agent count set to " + std::to_string(count);
       break;
     }
     case replace::editor::MaintenanceAction::shard_max_user: {
@@ -1542,8 +1563,10 @@ void run_maintenance_action(App& app, replace::editor::MaintenanceAction action)
       }
       request.shard_id = id;
       request.max_user = max_user;
-      description = "_UpdateShardMaxUser @nID = " + std::to_string(id) +
+      description = procedure + " @nID = " + std::to_string(id) +
                     ", @nMaxUser = " + std::to_string(max_user);
+      outcome = "Shard " + std::to_string(id) + " max users set to " +
+                std::to_string(max_user);
       break;
     }
     case replace::editor::MaintenanceAction::shard_name: {
@@ -1559,7 +1582,8 @@ void run_maintenance_action(App& app, replace::editor::MaintenanceAction action)
       }
       request.shard_id = id;
       request.shard_name = name;
-      description = "_UpdateShardName @nID = " + std::to_string(id) + ", @szName = '" + name + "'";
+      description = procedure + " @nID = " + std::to_string(id) + ", @szName = '" + name + "'";
+      outcome = "Shard " + std::to_string(id) + " renamed to '" + name + "'";
       break;
     }
   }
@@ -1575,7 +1599,9 @@ void run_maintenance_action(App& app, replace::editor::MaintenanceAction action)
   const replace::editor::MaintenanceReport report =
       replace::editor::run_maintenance(*app.database, request);
   if (!report.ok) {
-    set_status(app, true, report.message);
+    // The action is named on both outcomes: a failure that only echoed the driver
+    // error left the operator unsure which of the three buttons had run.
+    set_status(app, true, outcome + " failed. " + report.message);
     return;
   }
   // The procedures change shard rows, so an open copy of one is re-read rather
@@ -1583,7 +1609,7 @@ void run_maintenance_action(App& app, replace::editor::MaintenanceAction action)
   if (app.selected_table >= 0) {
     load_table(app, app.selected_table);
   }
-  set_status(app, false, description + " ran.");
+  set_status(app, false, outcome + ". " + procedure + " ran.");
 }
 
 /// Opens the certification database from the database page's own inputs, so the
@@ -2225,7 +2251,13 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   }
 
   // Rows are offset by the vertical scroll, so a row is reachable by scrolling to
-  // it rather than only by having it near the top of the table.
+  // it rather than only by having it near the top of the table. The band below the
+  // header is clipped separately: a row only half scrolled out still paints its
+  // whole rectangle, and the outer clip stops at the card's top edge, so without
+  // this it covered the header and the rows under it.
+  target.PushAxisAlignedClip(
+      D2D1::RectF(area.left, area.top + kGridHeaderHeight, area.right, area.bottom),
+      D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
   float y = area.top + kGridHeaderHeight - app.grid_vscroll;
   for (std::size_t index = 0; index < app.table.rows.size(); ++index) {
     if (y + kGridRowHeight < area.top + kGridHeaderHeight) {
@@ -2258,6 +2290,20 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
         target.FillRectangle(cell, app.solid.Get());
         app.solid->SetColor(rgb(palette(app).accent));
         target.DrawRectangle(cell, app.solid.Get(), 1.0F);
+        // Selected run of the draft, drawn before the text so the glyphs stay on
+        // top of the highlight, exactly as the form and connection fields do it.
+        const Selection selection = grid_selection_of(app);
+        if (!selection.empty()) {
+          const float begin =
+              prefix_width(app, app.grid_edit, selection.begin, cell.left + 4.0F);
+          const float end = prefix_width(app, app.grid_edit, selection.end, cell.left + 4.0F);
+          const float right = std::min(std::max(end, begin + 1.0F), cell.right - 2.0F);
+          app.solid->SetColor(rgb(palette(app).accent, 0.28F));
+          target.FillRectangle(
+              D2D1::RectF(std::min(begin, cell.right - 2.0F), cell.top + 3.0F, right,
+                          cell.bottom - 3.0F),
+              app.solid.Get());
+        }
         app.solid->SetColor(rgb(palette(app).text));
         draw_text(target, app.grid_edit, app.fmt_grid.Get(),
                   D2D1::RectF(cell.left + 4.0F, cell.top, cell.right - 2.0F, cell.bottom),
@@ -2292,6 +2338,7 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     y += kGridRowHeight;
   }
 
+  target.PopAxisAlignedClip();
   target.PopAxisAlignedClip();
 
   // The grid's scroll bar replaces the old "scroll for more" hint: the thumb shows
@@ -2429,6 +2476,45 @@ void replace_db_selection(App& app, const std::wstring& insert) {
   }
   const std::size_t end = std::min(selection.end, text.size());
   return text.substr(selection.begin, end - selection.begin);
+}
+
+/// Selection of the cell draft being edited, mirroring `selection_of`. The grid
+/// keeps its own caret and anchor because a cell edit is not a form field.
+[[nodiscard]] Selection grid_selection_of(const App& app) {
+  const std::size_t low = std::min(app.grid_caret, app.grid_anchor);
+  const std::size_t high = std::max(app.grid_caret, app.grid_anchor);
+  return Selection{low, high};
+}
+
+/// Puts the cell draft's caret at `position` and collapses its selection.
+void place_grid_caret(App& app, std::size_t position) {
+  app.grid_caret = std::min(position, app.grid_edit.size());
+  app.grid_anchor = app.grid_caret;
+}
+
+void select_all_grid(App& app) {
+  app.grid_anchor = 0;
+  app.grid_caret = app.grid_edit.size();
+}
+
+/// Replaces the cell draft's selection with `insert`, so Ctrl+V overwrites the
+/// selected run instead of appending to the value.
+void replace_grid_selection(App& app, const std::wstring& insert) {
+  const Selection selection = grid_selection_of(app);
+  const std::size_t begin = std::min(selection.begin, app.grid_edit.size());
+  const std::size_t end = std::min(selection.end, app.grid_edit.size());
+  app.grid_edit.replace(begin, end - begin, insert);
+  place_grid_caret(app, begin + insert.size());
+}
+
+/// The cell draft's selected text, for Ctrl+C.
+[[nodiscard]] std::wstring grid_selected_text(const App& app) {
+  const Selection selection = grid_selection_of(app);
+  if (selection.empty() || selection.begin >= app.grid_edit.size()) {
+    return {};
+  }
+  const std::size_t end = std::min(selection.end, app.grid_edit.size());
+  return app.grid_edit.substr(selection.begin, end - selection.begin);
 }
 
 /// Puts the caret at `position` and collapses the selection there.
@@ -2735,6 +2821,13 @@ void toggle_theme(App& app) {
       InvalidateRect(app.window, nullptr, FALSE);
       return true;
     }
+    // A press that does not land on one of the connection inputs takes focus away
+    // from them, so their caret is disarmed here rather than only in the
+    // not-yet-connected branch below. Otherwise a stale `db_field` stayed set while
+    // a grid cell or a maintenance button was the control on screen.
+    if (db_field_at(size, cursor) < 0) {
+      app.db_field = -1;
+    }
     // The maintenance buttons are part of the block above the table list, so they
     // are tested before the list and the grid.
     for (int index = 0; index < kMaintenanceButtonCount; ++index) {
@@ -2933,14 +3026,16 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             return 0;
           }
           if (wparam == L'\b') {
-            if (app->grid_caret > 0 && app->grid_caret <= app->grid_edit.size()) {
+            if (!grid_selection_of(*app).empty()) {
+              replace_grid_selection(*app, {});
+            } else if (app->grid_caret > 0 && app->grid_caret <= app->grid_edit.size()) {
               app->grid_edit.erase(app->grid_caret - 1, 1);
-              --app->grid_caret;
+              place_grid_caret(*app, app->grid_caret - 1);
             }
           } else if (wparam >= 0x20 && wparam != 0x7F) {
-            const std::size_t caret = std::min(app->grid_caret, app->grid_edit.size());
-            app->grid_edit.insert(caret, 1, static_cast<wchar_t>(wparam));
-            app->grid_caret = caret + 1;
+            // A selection is replaced, so typing over a selected run behaves like a
+            // native edit control.
+            replace_grid_selection(*app, std::wstring(1, static_cast<wchar_t>(wparam)));
           }
           InvalidateRect(window, nullptr, FALSE);
           return 0;
@@ -2993,6 +3088,22 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         // 0x01/0x03/0x16 for Ctrl+A/C/V, so a `wparam == 'A'` test in WM_CHAR never
         // matched and none of the three ever ran.
         if (control && (wparam == 'A' || wparam == 'C' || wparam == 'V')) {
+          // A cell edit comes first: it is the control the operator is looking at,
+          // and `db_field` is only cleared when a press lands outside the inputs,
+          // which a click on a grid cell does not do. Testing `db_field` first sent
+          // every paste into an Agent count box that still looked unfocused.
+          if (app->grid_row >= 0) {
+            if (wparam == 'A') {
+              select_all_grid(*app);
+            } else if (wparam == 'C') {
+              static_cast<void>(copy_to_clipboard(window, grid_selected_text(*app)));
+            } else if (const std::wstring clipboard = paste_from_clipboard(window);
+                       !clipboard.empty()) {
+              replace_grid_selection(*app, clipboard);
+            }
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          }
           if (app->page == Page::database && app->db_field >= 0) {
             if (wparam == 'A') {
               select_all_db(*app);
@@ -3030,28 +3141,49 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
               InvalidateRect(window, nullptr, FALSE);
               return 0;
             case VK_LEFT:
-              if (app->grid_caret > 0) {
-                --app->grid_caret;
+              if (shift) {
+                if (app->grid_caret > 0) {
+                  --app->grid_caret;
+                }
+              } else {
+                const Selection selection = grid_selection_of(*app);
+                place_grid_caret(*app, selection.empty()
+                                            ? (app->grid_caret > 0 ? app->grid_caret - 1 : 0)
+                                            : selection.begin);
               }
               InvalidateRect(window, nullptr, FALSE);
               return 0;
             case VK_RIGHT:
-              if (app->grid_caret < app->grid_edit.size()) {
-                ++app->grid_caret;
+              if (shift) {
+                app->grid_caret = std::min(app->grid_caret + 1, app->grid_edit.size());
+              } else {
+                const Selection selection = grid_selection_of(*app);
+                place_grid_caret(*app, selection.empty() ? app->grid_caret + 1 : selection.end);
               }
               InvalidateRect(window, nullptr, FALSE);
               return 0;
             case VK_HOME:
-              app->grid_caret = 0;
+              if (shift) {
+                app->grid_caret = 0;
+              } else {
+                place_grid_caret(*app, 0);
+              }
               InvalidateRect(window, nullptr, FALSE);
               return 0;
             case VK_END:
-              app->grid_caret = app->grid_edit.size();
+              if (shift) {
+                app->grid_caret = app->grid_edit.size();
+              } else {
+                place_grid_caret(*app, app->grid_edit.size());
+              }
               InvalidateRect(window, nullptr, FALSE);
               return 0;
             case VK_DELETE:
-              if (app->grid_caret < app->grid_edit.size()) {
+              if (!grid_selection_of(*app).empty()) {
+                replace_grid_selection(*app, {});
+              } else if (app->grid_caret < app->grid_edit.size()) {
                 app->grid_edit.erase(app->grid_caret, 1);
+                place_grid_caret(*app, app->grid_caret);
               }
               InvalidateRect(window, nullptr, FALSE);
               return 0;

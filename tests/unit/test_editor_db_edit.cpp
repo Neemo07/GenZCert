@@ -14,6 +14,7 @@ using replace::editor::insert_statement;
 using replace::editor::is_null_text;
 using replace::editor::MaintenanceAction;
 using replace::editor::MaintenanceRequest;
+using replace::editor::maintenance_action_name;
 using replace::editor::maintenance_statement;
 using replace::editor::run_maintenance;
 using replace::editor::TableSpec;
@@ -167,6 +168,24 @@ TEST_CASE("Every maintenance action names its procedure through the call escape"
            std::string("{call [dbo].[_UpdateShardMaxUser] (?, ?)}"));
   CHECK_EQ(maintenance_statement(MaintenanceAction::shard_name),
            std::string("{call [dbo].[_UpdateShardName] (?, ?)}"));
+}
+
+TEST_CASE("Each maintenance action reports itself, not a generic success line") {
+  // Three buttons share one status bar. The report is what tells the operator which
+  // procedure ran, so a shared sentence would make a failure unattributable.
+  CHECK_EQ(maintenance_action_name(MaintenanceAction::agent_count),
+           std::string("_UpdateAgentCount"));
+  CHECK_EQ(maintenance_action_name(MaintenanceAction::shard_max_user),
+           std::string("_UpdateShardMaxUser"));
+  CHECK_EQ(maintenance_action_name(MaintenanceAction::shard_name),
+           std::string("_UpdateShardName"));
+
+  const std::string first = maintenance_action_name(MaintenanceAction::agent_count);
+  const std::string second = maintenance_action_name(MaintenanceAction::shard_max_user);
+  const std::string third = maintenance_action_name(MaintenanceAction::shard_name);
+  CHECK(first != second);
+  CHECK(second != third);
+  CHECK(first != third);
 }
 
 TEST_CASE("An out-of-range maintenance request never reaches the server") {

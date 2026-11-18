@@ -180,7 +180,7 @@ CellWriteReport write_cell(replace::common::db::OdbcConnection& connection,
                              "Nothing was written: the row no longer matches."};
     }
     return CellWriteReport{WriteOutcome::written,
-                           "The database modifications have been successfully applied."};
+                           "Wrote the new value to " + request.spec.name + "."};
   } catch (const OdbcError& error) {
     return CellWriteReport{WriteOutcome::rejected,
                            std::string("Write failed: ") + error.what()};
@@ -242,7 +242,8 @@ InsertReport insert_row(replace::common::db::OdbcConnection& connection,
     // operator's to fix, so the message is shown rather than thrown.
     return InsertReport{false, std::string("Insert failed: ") + error.what()};
   }
-  return InsertReport{true, "The database modifications have been successfully applied."};
+  return InsertReport{true, "Inserted " + std::to_string(request.values.size()) +
+                                " value(s) into " + request.spec.name + "."};
 }
 
 std::string maintenance_statement(MaintenanceAction action) {
@@ -255,6 +256,20 @@ std::string maintenance_statement(MaintenanceAction action) {
       return "{call [dbo].[_UpdateShardMaxUser] (?, ?)}";
     case MaintenanceAction::shard_name:
       return "{call [dbo].[_UpdateShardName] (?, ?)}";
+  }
+  return {};
+}
+
+/// The procedure name for `action`. The status bar names the work from this, so a
+/// failure reports which of the three buttons ran instead of only the driver text.
+[[nodiscard]] std::string maintenance_action_name(MaintenanceAction action) {
+  switch (action) {
+    case MaintenanceAction::agent_count:
+      return "_UpdateAgentCount";
+    case MaintenanceAction::shard_max_user:
+      return "_UpdateShardMaxUser";
+    case MaintenanceAction::shard_name:
+      return "_UpdateShardName";
   }
   return {};
 }
@@ -314,7 +329,8 @@ MaintenanceReport run_maintenance(replace::common::db::OdbcConnection& connectio
   } catch (const OdbcError& error) {
     return MaintenanceReport{false, std::string("The procedure reported: ") + error.what()};
   }
-  return MaintenanceReport{true, "The database modifications have been successfully applied."};
+  return MaintenanceReport{
+      true, maintenance_action_name(request.action) + " applied the change."};
 }
 
 }  // namespace replace::editor
