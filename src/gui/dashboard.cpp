@@ -78,7 +78,15 @@ constexpr float kIconHeight = 32.0F;
 constexpr float kTabHeight = 30.0F;
 constexpr float kMetricHeight = 118.0F;
 constexpr float kHeaderHeight = kTabHeight + kMetricHeight;
-constexpr float kLogHeight = 158.0F;
+/// The log panel is resizable: it opens at the collapsed height and the operator
+/// drags the grip on its top edge, or double-clicks it, to give the log more room.
+/// `kLogHeightCollapsed` keeps the rows at the height the panel always had, with
+/// `kLogHandleHeight` added for the grip band above the filter row.
+constexpr float kLogHandleHeight = 8.0F;
+constexpr float kLogHeightCollapsed = 158.0F + kLogHandleHeight;
+constexpr float kLogHeightExpanded = 460.0F;
+/// The map always keeps this much room, so the panel cannot swallow the tree.
+constexpr float kMapMinHeight = 160.0F;
 /// One log row, and the width of the scroll bar in the strip to their right.
 constexpr float kLogRowHeight = 20.0F;
 constexpr float kLogScrollbarWidth = 6.0F;
@@ -240,6 +248,14 @@ struct App final {
   /// newest entry. Zero shows the newest line, which is the state the panel opens in.
   float log_scroll = 0.0F;
   bool log_drag = false;
+  /// Height of the log panel. The grip on its top edge drags it, and a double
+  /// click there toggles between collapsed and expanded. `log_height` is clamped
+  /// against the client area whenever it is read, so the panel can never take the
+  /// map's room.
+  float log_height = kLogHeightCollapsed;
+  bool log_height_drag = false;
+  float log_height_drag_origin = 0.0F;
+  float log_height_drag_start = 0.0F;
 
   float zoom = 1.0F;
   D2D1_POINT_2F pan{0.0F, 0.0F};
@@ -286,6 +302,47 @@ struct App final {
   return D2D1::ColorF(value, alpha);
 }
 
+/// Dark theme, applied by swapping these values. The names describe the role, so
+/// the drawing code does not have to change with the theme. Values match the
+/// configuration editor's palette so the two windows read as one product.
+namespace palette {
+constexpr std::uint32_t background = 0x14171B;
+constexpr std::uint32_t sidebar = 0x1A1E24;
+constexpr std::uint32_t card = 0x21262D;
+constexpr std::uint32_t card_raised = 0x262D36;
+constexpr std::uint32_t border = 0x2E353D;
+constexpr std::uint32_t border_strong = 0x414A55;
+constexpr std::uint32_t text = 0xE6EAEF;
+constexpr std::uint32_t muted = 0x9AA4B0;
+constexpr std::uint32_t faint = 0x6E7885;
+constexpr std::uint32_t accent = 0x4D93FF;
+/// Accent used as text rather than as a fill, where the accent itself would be
+/// too dark against the panel.
+constexpr std::uint32_t accent_text = 0x8FC0FF;
+constexpr std::uint32_t warning = 0xF0A055;
+constexpr std::uint32_t on_accent = 0xFFFFFF;
+constexpr std::uint32_t grid = 0x2B323A;
+constexpr std::uint32_t grid_header = 0x272D35;
+constexpr std::uint32_t active_fill = 0x2A313A;
+constexpr std::uint32_t hover_fill = 0x232932;
+constexpr std::uint32_t chip_fill = 0x272D35;
+constexpr std::uint32_t input_fill = 0x2A313A;
+constexpr std::uint32_t input_fill_idle = 0x1F242B;
+constexpr std::uint32_t placeholder = 0x6E7885;
+constexpr std::uint32_t pill_fill = 0x2A313A;
+constexpr std::uint32_t pill_hover_fill = 0x243349;
+/// Map texture: the gradient behind the tree, its dot grid, and the edge lines.
+constexpr std::uint32_t map_top = 0x191D23;
+constexpr std::uint32_t map_bottom = 0x14171B;
+constexpr std::uint32_t dot = 0x232A33;
+constexpr std::uint32_t edge = 0x4A5563;
+/// Monitor screens: a running module lights its screen, an idle one stays flat.
+constexpr std::uint32_t screen_lit = 0x9CC4FF;
+constexpr std::uint32_t screen_off = 0x2E353D;
+constexpr std::uint32_t screen_line_lit = 0x5C8FD6;
+constexpr std::uint32_t screen_line = 0x3C444E;
+}  // namespace palette
+
 [[nodiscard]] std::wstring widen(std::string_view text) {
   if (text.empty()) {
     return {};
@@ -300,9 +357,18 @@ struct App final {
   return result;
 }
 
-[[nodiscard]] D2D1_RECT_F map_rect(D2D1_SIZE_F size) {
+/// Height of the log panel right now: the height the operator chose, clamped so
+/// the map keeps `kMapMinHeight` and the panel keeps room for its grip and filter
+/// row. Everything that lays out against the panel must read this, not the raw
+/// stored value, so a small window cannot push the map off-screen.
+[[nodiscard]] float log_panel_height(const App& app, D2D1_SIZE_F size) {
+  const float ceiling = std::max(kLogHeightCollapsed, size.height - kHeaderHeight - kMapMinHeight);
+  return std::clamp(app.log_height, kLogHeightCollapsed, ceiling);
+}
+
+[[nodiscard]] D2D1_RECT_F map_rect(D2D1_SIZE_F size, float log_height) {
   return D2D1::RectF(0.0F, kHeaderHeight, size.width,
-                     std::max(kHeaderHeight + 1.0F, size.height - kLogHeight));
+                     std::max(kHeaderHeight + 1.0F, size.height - log_height));
 }
 
 [[nodiscard]] D2D1_SIZE_F client_size(const App& app) {
@@ -448,7 +514,7 @@ void discard_device_resources(App& app) {
 
   if (!app.solid) {
     const HRESULT created =
-        app.target->CreateSolidColorBrush(rgb(0xFFFFFF), app.solid.GetAddressOf());
+        app.target->CreateSolidColorBrush(rgb(palette::text), app.solid.GetAddressOf());
     if (FAILED(created)) {
       return false;
     }
@@ -458,7 +524,8 @@ void discard_device_resources(App& app) {
   if (!app.map_brush || size.width != app.gradient_size.width ||
       size.height != app.gradient_size.height) {
     app.map_brush.Reset();
-    if (!create_gradient(app.target.Get(), size, 0xEDEFF2, 0xE2E6EB, app.map_brush)) {
+    if (!create_gradient(app.target.Get(), size, palette::map_top, palette::map_bottom,
+                         app.map_brush)) {
       return false;
     }
     app.gradient_size = size;
@@ -508,7 +575,7 @@ void apply_layout(App& app) {
 
 void fit_view(App& app) {
   const D2D1_SIZE_F size = client_size(app);
-  const D2D1_RECT_F map = map_rect(size);
+  const D2D1_RECT_F map = map_rect(size, log_panel_height(app, size));
   const float width = std::max(app.layout.width, 1.0F);
   const float height = std::max(app.layout.height, 1.0F);
   // Fixed default scale (PRD FR-10): the map opens at 80 % and the operator
@@ -522,6 +589,9 @@ void fit_view(App& app) {
 }
 
 
+/// Appends one entry, newest at the front. The panel draws `app.log` from the
+/// first element down, so the newest line is always the top row and older lines
+/// fall towards the bottom (owner request: newest at top, older below).
 void push_log(App& app, bool warning, std::wstring text) {
   LogEntry entry;
   entry.warning = warning;
@@ -1311,9 +1381,9 @@ void stop_worker(App& app) {
 }
 
 void draw_tab_strip(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
-  app.solid->SetColor(rgb(0xF7F8F9));
+  app.solid->SetColor(rgb(palette::sidebar));
   target.FillRectangle(D2D1::RectF(0.0F, 0.0F, size.width, kTabHeight), app.solid.Get());
-  app.solid->SetColor(rgb(0xD7DADE));
+  app.solid->SetColor(rgb(palette::border));
   target.FillRectangle(D2D1::RectF(0.0F, kTabHeight - 1.0F, size.width, kTabHeight),
                        app.solid.Get());
 
@@ -1325,13 +1395,13 @@ void draw_tab_strip(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     const D2D1_RECT_F rect = tab_rect(tab);
     const bool hot = app.tab_hot == static_cast<int>(tab);
     if (active) {
-      app.solid->SetColor(rgb(0xE4E8ED));
+      app.solid->SetColor(rgb(palette::active_fill));
       target.FillRoundedRectangle(D2D1::RoundedRect(rect, 3.0F, 3.0F), app.solid.Get());
     } else if (hot) {
-      app.solid->SetColor(rgb(0xEDF1F6));
+      app.solid->SetColor(rgb(palette::hover_fill));
       target.FillRoundedRectangle(D2D1::RoundedRect(rect, 3.0F, 3.0F), app.solid.Get());
     }
-    app.solid->SetColor(active ? rgb(0x1B4EA8) : (hot ? rgb(0x33383F) : rgb(0x6E747C)));
+    app.solid->SetColor(active ? rgb(palette::accent_text) : (hot ? rgb(palette::text) : rgb(palette::muted)));
     draw_text(target, label, app.fmt_tab.Get(),
               D2D1::RectF(rect.left + 10.0F, 0.0F, rect.right - 8.0F, kTabHeight),
               app.solid.Get());
@@ -1343,11 +1413,13 @@ void draw_tab_strip(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   draw_page_tab(Tab::cluster, L"CERTIFICATION / CLUSTER CONTROL", app.page == Page::cluster);
   draw_page_tab(Tab::reload, L"Reload", false);
 
-  app.solid->SetColor(rgb(0x8C9299));
+  app.solid->SetColor(rgb(palette::muted));
   draw_text(target, L"F5 reload \x00B7 F reset \x00B7 click a node", app.fmt_hint.Get(),
             D2D1::RectF(size.width - 430.0F, 0.0F, size.width - 96.0F, kTabHeight),
             app.solid.Get());
-  draw_text(target, app.live ? L"Light \x00B7 live" : L"Light \x00B7 demo", app.fmt_tab.Get(),
+  // The right cap reports the map's source, not the theme: `live` means the
+  // topology came from the certification database.
+  draw_text(target, app.live ? L"Live \x00B7 DB" : L"Demo \x00B7 built-in", app.fmt_tab.Get(),
             D2D1::RectF(size.width - 88.0F, 0.0F, size.width - 12.0F, kTabHeight),
             app.solid.Get());
 }
@@ -1355,9 +1427,9 @@ void draw_tab_strip(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
 void draw_metric_strip(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   const float top = kTabHeight;
   const float bottom = kHeaderHeight;
-  app.solid->SetColor(rgb(0xFCFCFD));
+  app.solid->SetColor(rgb(palette::card));
   target.FillRectangle(D2D1::RectF(0.0F, top, size.width, bottom), app.solid.Get());
-  app.solid->SetColor(rgb(0xD7DADE));
+  app.solid->SetColor(rgb(palette::border));
   target.FillRectangle(D2D1::RectF(0.0F, bottom - 1.0F, size.width, bottom), app.solid.Get());
 
   // Two counters as chips across the top of the strip. They get their own row so
@@ -1378,19 +1450,19 @@ void draw_metric_strip(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   for (const Counter& counter : counters) {
     const D2D1_RECT_F chip =
         D2D1::RectF(chip_left, top + kChipTop, chip_left + kChipWidth, top + kChipTop + kChipHeight);
-    app.solid->SetColor(rgb(0xFFFFFF));
+    app.solid->SetColor(rgb(palette::card_raised));
     target.FillRoundedRectangle(D2D1::RoundedRect(chip, 3.0F, 3.0F), app.solid.Get());
-    app.solid->SetColor(rgb(0xE4E7EA));
+    app.solid->SetColor(rgb(palette::grid));
     target.DrawRoundedRectangle(D2D1::RoundedRect(chip, 3.0F, 3.0F), app.solid.Get(), 1.0F);
     app.solid->SetColor(rgb(counter.bullet));
     target.FillRectangle(D2D1::RectF(chip.left + 8.0F, chip.top + 7.0F, chip.left + 14.0F,
                                      chip.top + 13.0F),
                          app.solid.Get());
-    app.solid->SetColor(rgb(0x62686F));
+    app.solid->SetColor(rgb(palette::muted));
     draw_text(target, counter.label, app.fmt_chip_label.Get(),
               D2D1::RectF(chip.left + 20.0F, chip.top, chip.right - 42.0F, chip.bottom),
               app.solid.Get());
-    app.solid->SetColor(rgb(0x33383F));
+    app.solid->SetColor(rgb(palette::text));
     draw_text(target, counter.value, app.fmt_chip_value.Get(),
               D2D1::RectF(chip.right - 40.0F, chip.top, chip.right - 8.0F, chip.bottom),
               app.solid.Get());
@@ -1405,17 +1477,17 @@ void draw_metric_strip(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   const float plot_right = size.width - 52.0F;
   const float plot_top = top + 34.0F;
   const float plot_bottom = bottom - 22.0F;
-  app.solid->SetColor(rgb(0xE4E7EA));
+  app.solid->SetColor(rgb(palette::grid));
   for (int step = 0; step <= 3; ++step) {
     const float fraction = static_cast<float>(step) / 3.0F;
     const float y = plot_bottom - (plot_bottom - plot_top) * fraction;
     target.DrawLine(D2D1::Point2F(plot_left, y), D2D1::Point2F(plot_right, y), app.solid.Get(),
                     1.0F, app.dotted.Get());
-    app.solid->SetColor(rgb(0xA5AAB1));
+    app.solid->SetColor(rgb(palette::faint));
     const std::wstring label = std::to_wstring(static_cast<int>(kCeiling * fraction));
     draw_text(target, label, app.fmt_axis.Get(),
               D2D1::RectF(6.0F, y - 7.0F, plot_left - 6.0F, y + 7.0F), app.solid.Get());
-    app.solid->SetColor(rgb(0xE4E7EA));
+    app.solid->SetColor(rgb(palette::grid));
   }
 
   // Samples: connections are not reported by the certification database, so the
@@ -1442,7 +1514,7 @@ void draw_metric_strip(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
         if (started) {
           sink->EndFigure(D2D1_FIGURE_END_OPEN);
           if (SUCCEEDED(sink->Close())) {
-            app.solid->SetColor(rgb(0x2F7CF6));
+            app.solid->SetColor(rgb(palette::accent));
             target.DrawGeometry(geometry.Get(), app.solid.Get(), 1.4F);
           }
         }
@@ -1450,7 +1522,7 @@ void draw_metric_strip(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     }
   }
 
-  app.solid->SetColor(rgb(0xA5AAB1));
+  app.solid->SetColor(rgb(palette::faint));
   const std::wstring axis[] = {L"-228 s", L"-171 s", L"-114 s", L"-57 s", L"now"};
   for (std::size_t index = 0; index < 5; ++index) {
     const float fraction = static_cast<float>(index) / 4.0F;
@@ -1463,15 +1535,15 @@ void draw_metric_strip(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   }
 
   // Legend on the top right of the strip.
-  app.solid->SetColor(rgb(0x8C9299));
+  app.solid->SetColor(rgb(palette::muted));
   draw_text(target, L"CEILING 120  \x00B7  1 SAMPLE / SECOND", app.fmt_chip_label.Get(),
             D2D1::RectF(size.width - 330.0F, top + 4.0F, size.width - 96.0F, top + 20.0F),
             app.solid.Get());
   const D2D1_RECT_F badge =
       D2D1::RectF(size.width - 88.0F, top + 5.0F, size.width - 12.0F, top + 19.0F);
-  app.solid->SetColor(rgb(0x2F7CF6));
+  app.solid->SetColor(rgb(palette::accent));
   target.FillRoundedRectangle(D2D1::RoundedRect(badge, 2.0F, 2.0F), app.solid.Get());
-  app.solid->SetColor(rgb(0xFFFFFF));
+  app.solid->SetColor(rgb(palette::on_accent));
   draw_text(target, L"SAMPLING", app.fmt_chip_label.Get(),
             D2D1::RectF(badge.left + 4.0F, badge.top, badge.right - 4.0F, badge.bottom),
             app.solid.Get());
@@ -1520,7 +1592,7 @@ void draw_edges(App& app, ID2D1RenderTarget& target) {
   if (FAILED(sink->Close()) || !any) {
     return;
   }
-  app.solid->SetColor(rgb(0x9AA1AA));
+  app.solid->SetColor(rgb(palette::edge));
   target.DrawGeometry(geometry.Get(), app.solid.Get(), 1.0F, app.dotted.Get());
 }
 
@@ -1530,7 +1602,7 @@ void draw_monitor(App& app, ID2D1RenderTarget& target, D2D1_POINT_2F center, boo
   const float top = center.y - kIconHeight / 2.0F;
   const D2D1_RECT_F screen = D2D1::RectF(left, top, left + kIconWidth, top + kIconHeight - 10.0F);
 
-  app.solid->SetColor(rgb(0x9AA1AA));
+  app.solid->SetColor(rgb(palette::edge));
   target.FillRectangle(D2D1::RectF(center.x - 4.0F, screen.bottom, center.x + 5.0F,
                                    screen.bottom + 5.0F),
                        app.solid.Get());
@@ -1545,16 +1617,16 @@ void draw_monitor(App& app, ID2D1RenderTarget& target, D2D1_POINT_2F center, boo
   // default (PRD FR-10). Lit is the lighter state, as in the reference window,
   // so a running module reads at a glance.
   if (lit) {
-    app.solid->SetColor(rgb(0xF7F8FA));
+    app.solid->SetColor(rgb(palette::screen_lit));
   } else {
-    app.solid->SetColor(rgb(0xE2E6EA));
+    app.solid->SetColor(rgb(palette::screen_off));
   }
   target.FillRoundedRectangle(D2D1::RoundedRect(screen, 2.0F, 2.0F), app.solid.Get());
-  app.solid->SetColor(selected ? rgb(0x2F7CF6) : rgb(0x9AA1AA));
+  app.solid->SetColor(selected ? rgb(palette::accent) : rgb(palette::edge));
   target.DrawRoundedRectangle(D2D1::RoundedRect(screen, 2.0F, 2.0F), app.solid.Get(),
                               selected ? 2.0F : 1.0F);
 
-  app.solid->SetColor(lit ? rgb(0xD3DADF) : rgb(0xC6CBD1));
+  app.solid->SetColor(lit ? rgb(palette::screen_line_lit) : rgb(palette::screen_line));
   target.DrawRectangle(D2D1::RectF(screen.left + 4.0F, screen.top + 4.0F, screen.right - 4.0F,
                                    screen.bottom - 4.0F),
                        app.solid.Get());
@@ -1595,7 +1667,7 @@ void draw_nodes(App& app, ID2D1RenderTarget& target) {
                      (state != app.modules.end() && state->second.running);
 
     if (hovered || selected) {
-      app.solid->SetColor(selected ? rgb(0x2F7CF6, 0.10F) : rgb(0x2F7CF6, 0.05F));
+      app.solid->SetColor(selected ? rgb(palette::accent, 0.18F) : rgb(palette::accent, 0.09F));
       target.FillRoundedRectangle(
           D2D1::RoundedRect(D2D1::RectF(placed.x - 8.0F, placed.y - 6.0F,
                                         placed.x + kNodeWidth + 8.0F, placed.y + kNodeHeight),
@@ -1608,7 +1680,7 @@ void draw_nodes(App& app, ID2D1RenderTarget& target) {
                  lit, selected);
 
     const std::wstring label = std::to_wstring(node->body_id) + L"-" + widen(node->module);
-    app.solid->SetColor(selected ? rgb(0x1B4EA8) : rgb(0x33383F));
+    app.solid->SetColor(selected ? rgb(palette::accent_text) : rgb(palette::text));
     draw_text(target, label, app.fmt_node.Get(),
               D2D1::RectF(placed.x, placed.y + kIconHeight + 8.0F, placed.x + kNodeWidth,
                           placed.y + kNodeHeight),
@@ -1631,8 +1703,8 @@ struct ActionRow final {
   D2D1_RECT_F hide_all{};
 };
 
-[[nodiscard]] ActionRow action_row(D2D1_SIZE_F size) {
-  const D2D1_RECT_F map = map_rect(size);
+[[nodiscard]] ActionRow action_row(const App& app, D2D1_SIZE_F size) {
+  const D2D1_RECT_F map = map_rect(size, log_panel_height(app, size));
   constexpr float kGap = 6.0F;
   constexpr float kHeight = 24.0F;
   // Stacked vertically (owner request): one column at the map's top-left corner,
@@ -1665,11 +1737,11 @@ struct ActionRow final {
 void draw_action_pill(App& app, ID2D1RenderTarget& target, const D2D1_RECT_F& pill,
                       std::wstring_view label, bool enabled, bool hot) {
   const bool lifted = enabled && hot;
-  app.solid->SetColor(lifted ? rgb(0xE8F0F8) : rgb(0xFFFFFF, 0.94F));
+  app.solid->SetColor(lifted ? rgb(palette::pill_hover_fill) : rgb(palette::pill_fill));
   target.FillRoundedRectangle(D2D1::RoundedRect(pill, 4.0F, 4.0F), app.solid.Get());
-  app.solid->SetColor(lifted ? rgb(0x9DC0E4) : rgb(0xCBD1D8));
+  app.solid->SetColor(lifted ? rgb(palette::accent) : rgb(palette::border_strong));
   target.DrawRoundedRectangle(D2D1::RoundedRect(pill, 4.0F, 4.0F), app.solid.Get(), 1.0F);
-  app.solid->SetColor(!enabled ? rgb(0xA5AAB1) : (lifted ? rgb(0x1B4EA8) : rgb(0x3A3F46)));
+  app.solid->SetColor(!enabled ? rgb(palette::faint) : (lifted ? rgb(palette::accent_text) : rgb(palette::text)));
   const std::wstring text(label);
   draw_text(target, text, app.fmt_log_text.Get(),
             D2D1::RectF(pill.left + 8.0F, pill.top, pill.right - 8.0F, pill.bottom),
@@ -1707,7 +1779,7 @@ void draw_action_pill(App& app, ID2D1RenderTarget& target, const D2D1_RECT_F& pi
 }
 
 void draw_action_row(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
-  const ActionRow row = action_row(size);
+  const ActionRow row = action_row(app, size);
   const bool running = any_module_running(app);
   draw_action_pill(app, target, row.start_all, L"Start all", true,
                    app.action_hot == static_cast<int>(ActionPill::start_all));
@@ -1739,7 +1811,7 @@ struct PopoverGeometry final {
     return false;
   }
   const D2D1_RECT_F anchor = node_screen_rect(app, *placed);
-  const D2D1_RECT_F map = map_rect(size);
+  const D2D1_RECT_F map = map_rect(size, log_panel_height(app, size));
   constexpr float kCardWidth = 276.0F;
   constexpr float kCardHeight = 150.0F;
   // Right of the node where it fits, else left, and always inside the map.
@@ -1772,15 +1844,15 @@ void draw_popover(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   if (node == nullptr) {
     return;
   }
-  app.solid->SetColor(rgb(0xFFFFFF, 0.98F));
+  app.solid->SetColor(rgb(palette::card_raised, 0.98F));
   target.FillRoundedRectangle(D2D1::RoundedRect(geometry.card, 6.0F, 6.0F), app.solid.Get());
-  app.solid->SetColor(rgb(0xB6BDC6));
+  app.solid->SetColor(rgb(palette::border_strong));
   target.DrawRoundedRectangle(D2D1::RoundedRect(geometry.card, 6.0F, 6.0F), app.solid.Get(), 1.0F);
 
   const float left = geometry.card.left + 12.0F;
   const float right = geometry.card.right - 12.0F;
   float y = geometry.card.top + 8.0F;
-  app.solid->SetColor(rgb(0x1B4EA8));
+  app.solid->SetColor(rgb(palette::accent_text));
   draw_text(target, node_label(app, app.popover_body), app.fmt_log_header.Get(),
             D2D1::RectF(left, y, right, y + 18.0F), app.solid.Get());
   y += 20.0F;
@@ -1798,7 +1870,7 @@ void draw_popover(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
           (node->division.empty() ? L"-" : widen(node->division)),
       running ? L"running, pid " + std::to_wstring(state->second.pid) : L"not started here",
   };
-  app.solid->SetColor(rgb(0x4A5057));
+  app.solid->SetColor(rgb(palette::muted));
   for (const std::wstring& row : rows) {
     draw_text(target, row, app.fmt_log_text.Get(), D2D1::RectF(left, y, right, y + 17.0F),
               app.solid.Get());
@@ -1808,10 +1880,10 @@ void draw_popover(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   const wchar_t* labels[4] = {L"Browse", L"Start", L"Stop", L"Hide"};
   for (std::size_t index = 0; index < 4; ++index) {
     const bool hot = app.popover_hot == static_cast<int>(index);
-    app.solid->SetColor(hot ? rgb(0x2F7CF6) : rgb(0xF2F3F5));
+    app.solid->SetColor(hot ? rgb(palette::accent) : rgb(palette::chip_fill));
     target.FillRoundedRectangle(D2D1::RoundedRect(geometry.buttons[index], 3.0F, 3.0F),
                                 app.solid.Get());
-    app.solid->SetColor(hot ? rgb(0xFFFFFF) : rgb(0x3A3F46));
+    app.solid->SetColor(hot ? rgb(palette::on_accent) : rgb(palette::text));
     draw_text(target, labels[index], app.fmt_log_text.Get(), geometry.buttons[index],
               app.solid.Get());
   }
@@ -1823,7 +1895,7 @@ void draw_selection_bar(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   if (node == nullptr) {
     return;
   }
-  const D2D1_RECT_F map = map_rect(size);
+  const D2D1_RECT_F map = map_rect(size, log_panel_height(app, size));
   std::wstring text = L"body " + std::to_wstring(node->body_id) + L"  \x00B7  module " +
                       std::to_wstring(node->module_id) + L"  \x00B7  ";
   text += node->machine.empty() ? L"unassigned machine" : widen(node->machine);
@@ -1836,29 +1908,29 @@ void draw_selection_bar(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
 
   const D2D1_RECT_F bar = D2D1::RectF(map.left + 14.0F, map.top + 12.0F,
                                       map.left + 14.0F + 520.0F, map.top + 38.0F);
-  app.solid->SetColor(rgb(0xFFFFFF, 0.94F));
+  app.solid->SetColor(rgb(palette::pill_fill, 0.94F));
   target.FillRoundedRectangle(D2D1::RoundedRect(bar, 4.0F, 4.0F), app.solid.Get());
-  app.solid->SetColor(rgb(0xCBD1D8));
+  app.solid->SetColor(rgb(palette::border_strong));
   target.DrawRoundedRectangle(D2D1::RoundedRect(bar, 4.0F, 4.0F), app.solid.Get(), 1.0F);
-  app.solid->SetColor(rgb(0x3A3F46));
+  app.solid->SetColor(rgb(palette::text));
   draw_text(target, text, app.fmt_log_text.Get(),
             D2D1::RectF(bar.left + 10.0F, bar.top, bar.right - 10.0F, bar.bottom), app.solid.Get());
 }
 
-[[nodiscard]] D2D1_RECT_F zoom_pill(D2D1_SIZE_F size) {
-  const D2D1_RECT_F map = map_rect(size);
+[[nodiscard]] D2D1_RECT_F zoom_pill(const App& app, D2D1_SIZE_F size) {
+  const D2D1_RECT_F map = map_rect(size, log_panel_height(app, size));
   return D2D1::RectF(map.right - 176.0F, map.top + 12.0F, map.right - 14.0F, map.top + 38.0F);
 }
 
 void draw_zoom_pill(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
-  const D2D1_RECT_F pill = zoom_pill(size);
-  app.solid->SetColor(rgb(0xFFFFFF, 0.94F));
+  const D2D1_RECT_F pill = zoom_pill(app, size);
+  app.solid->SetColor(rgb(palette::pill_fill, 0.94F));
   target.FillRoundedRectangle(D2D1::RoundedRect(pill, 4.0F, 4.0F), app.solid.Get());
-  app.solid->SetColor(rgb(0xCBD1D8));
+  app.solid->SetColor(rgb(palette::border_strong));
   target.DrawRoundedRectangle(D2D1::RoundedRect(pill, 4.0F, 4.0F), app.solid.Get(), 1.0F);
 
   const float y = (pill.top + pill.bottom) / 2.0F;
-  app.solid->SetColor(rgb(0x5A6068));
+  app.solid->SetColor(rgb(palette::muted));
   target.DrawLine(D2D1::Point2F(pill.left + 10.0F, y), D2D1::Point2F(pill.left + 20.0F, y),
                   app.solid.Get(), 1.4F);
   target.DrawLine(D2D1::Point2F(pill.right - 22.0F, y), D2D1::Point2F(pill.right - 12.0F, y),
@@ -1868,19 +1940,19 @@ void draw_zoom_pill(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
 
   wchar_t percent[16]{};
   swprintf_s(percent, L"%d%%", static_cast<int>(std::lround(app.zoom * 100.0F)));
-  app.solid->SetColor(rgb(0x3A3F46));
+  app.solid->SetColor(rgb(palette::text));
   draw_text(target, percent, app.fmt_pill.Get(),
             D2D1::RectF(pill.left + 24.0F, pill.top, pill.right - 26.0F, pill.bottom),
             app.solid.Get());
 }
 
-[[nodiscard]] D2D1_RECT_F log_search_rect(D2D1_SIZE_F size) {
-  const float top = size.height - kLogHeight;
+[[nodiscard]] D2D1_RECT_F log_search_rect(D2D1_SIZE_F size, float log_height) {
+  const float top = size.height - log_height + kLogHandleHeight;
   return D2D1::RectF(10.0F, top + 3.0F, 320.0F, top + 25.0F);
 }
 
-[[nodiscard]] D2D1_RECT_F log_filter_rect(D2D1_SIZE_F size) {
-  const float top = size.height - kLogHeight;
+[[nodiscard]] D2D1_RECT_F log_filter_rect(D2D1_SIZE_F size, float log_height) {
+  const float top = size.height - log_height + kLogHandleHeight;
   return D2D1::RectF(size.width - 122.0F, top + 5.0F, size.width - 12.0F, top + 24.0F);
 }
 
@@ -1904,16 +1976,23 @@ void draw_zoom_pill(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
 }
 
 /// The band the log rows occupy: below the column header, above the panel edge.
-[[nodiscard]] D2D1_RECT_F log_rows_rect(D2D1_SIZE_F size) {
-  const float top = size.height - kLogHeight;
+[[nodiscard]] D2D1_RECT_F log_rows_rect(D2D1_SIZE_F size, float log_height) {
+  const float top = size.height - log_height + kLogHandleHeight;
   return D2D1::RectF(0.0F, top + 52.0F, size.width - 14.0F, size.height - 4.0F);
 }
 
 /// The scroll bar's track, in the strip the rows leave free on the right.
-[[nodiscard]] D2D1_RECT_F log_scrollbar_rect(D2D1_SIZE_F size) {
-  const D2D1_RECT_F rows = log_rows_rect(size);
+[[nodiscard]] D2D1_RECT_F log_scrollbar_rect(D2D1_SIZE_F size, float log_height) {
+  const D2D1_RECT_F rows = log_rows_rect(size, log_height);
   return D2D1::RectF(size.width - kLogScrollbarWidth - 8.0F, rows.top,
                      size.width - 8.0F, rows.bottom);
+}
+
+/// The grip band on the panel's top edge. Dragging it changes the panel height and
+/// a double click toggles between the collapsed and expanded heights.
+[[nodiscard]] D2D1_RECT_F log_grip_rect(D2D1_SIZE_F size, float log_height) {
+  const float top = size.height - log_height;
+  return D2D1::RectF(0.0F, top, size.width, top + kLogHandleHeight);
 }
 
 /// How many entries the current filter and search let through.
@@ -1930,7 +2009,7 @@ void draw_zoom_pill(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
 /// Scroll distance available beyond the first screenful of rows. Zero when every
 /// visible entry already fits, which is what hides the bar.
 [[nodiscard]] float log_scroll_limit(const App& app, D2D1_SIZE_F size) {
-  const D2D1_RECT_F rows = log_rows_rect(size);
+  const D2D1_RECT_F rows = log_rows_rect(size, log_panel_height(app, size));
   const float total = static_cast<float>(log_visible_count(app)) * kLogRowHeight;
   return std::max(0.0F, total - (rows.bottom - rows.top));
 }
@@ -1962,37 +2041,50 @@ void draw_zoom_pill(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
 }
 
 void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
-  const float top = size.height - kLogHeight;
-  app.solid->SetColor(rgb(0xFFFFFF));
+  const float log_height = log_panel_height(app, size);
+  const float top = size.height - log_height;
+  app.solid->SetColor(rgb(palette::card));
   target.FillRectangle(D2D1::RectF(0.0F, top, size.width, size.height), app.solid.Get());
-  app.solid->SetColor(rgb(0xD7DADE));
+
+  // The grip band: a slightly lighter strip with a short bar in the middle, which
+  // is the drag target that resizes the panel.
+  const D2D1_RECT_F grip = log_grip_rect(size, log_height);
+  app.solid->SetColor(rgb(app.log_height_drag ? palette::hover_fill : palette::sidebar));
+  target.FillRectangle(grip, app.solid.Get());
+  const float grip_centre = (grip.left + grip.right) / 2.0F;
+  app.solid->SetColor(rgb(palette::border_strong));
+  target.DrawLine(D2D1::Point2F(grip_centre - 18.0F, grip.top + 5.0F),
+                  D2D1::Point2F(grip_centre + 18.0F, grip.top + 5.0F), app.solid.Get(), 2.0F);
+
+  app.solid->SetColor(rgb(palette::border));
   target.FillRectangle(D2D1::RectF(0.0F, top, size.width, top + 1.0F), app.solid.Get());
 
   // Filter row: a clickable search field, the entry count, and the type filter.
-  const float filter_top = top + 5.0F;
-  const D2D1_RECT_F search = log_search_rect(size);
-  app.solid->SetColor(app.log_search_focused ? rgb(0xFFFFFF) : rgb(0xF7F8F9));
+  const float filter_top = top + kLogHandleHeight + 5.0F;
+  const D2D1_RECT_F search = log_search_rect(size, log_height);
+  app.solid->SetColor(app.log_search_focused ? rgb(palette::input_fill)
+                                             : rgb(palette::input_fill_idle));
   target.FillRoundedRectangle(D2D1::RoundedRect(search, 3.0F, 3.0F), app.solid.Get());
-  app.solid->SetColor(app.log_search_focused ? rgb(0x2F7CF6) : rgb(0xE1E4E8));
+  app.solid->SetColor(app.log_search_focused ? rgb(palette::accent) : rgb(palette::border));
   target.DrawRoundedRectangle(D2D1::RoundedRect(search, 3.0F, 3.0F), app.solid.Get(), 1.0F);
 
-  app.solid->SetColor(rgb(0x9AA1AA));
+  app.solid->SetColor(rgb(palette::edge));
   target.DrawEllipse(D2D1::Ellipse(D2D1::Point2F(18.0F, filter_top + 8.0F), 5.0F, 5.0F),
                      app.solid.Get(), 1.2F);
   target.DrawLine(D2D1::Point2F(22.0F, filter_top + 12.0F),
                   D2D1::Point2F(26.0F, filter_top + 16.0F), app.solid.Get(), 1.4F);
   if (app.log_search.empty()) {
-    app.solid->SetColor(rgb(0xB0B5BB));
+    app.solid->SetColor(rgb(palette::placeholder));
     draw_text(target, L"Search the log", app.fmt_log_text.Get(),
               D2D1::RectF(34.0F, filter_top, 240.0F, filter_top + 18.0F), app.solid.Get());
   } else {
-    app.solid->SetColor(rgb(0x33383F));
+    app.solid->SetColor(rgb(palette::text));
     draw_text(target, app.log_search,
               app.fmt_log_text.Get(),
               D2D1::RectF(34.0F, filter_top, search.right - 8.0F, filter_top + 18.0F),
               app.solid.Get());
     if (app.log_search_focused) {
-      app.solid->SetColor(rgb(0x2F7CF6));
+      app.solid->SetColor(rgb(palette::accent));
       const float caret = 36.0F + static_cast<float>(app.log_search.size()) * 6.0F;
       target.DrawLine(D2D1::Point2F(caret, filter_top + 3.0F),
                       D2D1::Point2F(caret, filter_top + 15.0F), app.solid.Get(), 1.2F);
@@ -2004,17 +2096,17 @@ void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
                                  ? std::to_wstring(app.log.size()) + L" entries"
                                  : std::to_wstring(shown) + L" of " +
                                        std::to_wstring(app.log.size()) + L" entries";
-  app.solid->SetColor(rgb(0x757B83));
+  app.solid->SetColor(rgb(palette::faint));
   draw_text(target, count, app.fmt_log_text.Get(),
             D2D1::RectF(size.width - 240.0F, filter_top, size.width - 130.0F,
                         filter_top + 18.0F),
             app.solid.Get());
-  const D2D1_RECT_F filter = log_filter_rect(size);
-  app.solid->SetColor(rgb(0xF2F3F5));
+  const D2D1_RECT_F filter = log_filter_rect(size, log_height);
+  app.solid->SetColor(rgb(palette::chip_fill));
   target.FillRoundedRectangle(D2D1::RoundedRect(filter, 3.0F, 3.0F), app.solid.Get());
-  app.solid->SetColor(rgb(0xC9CED4));
+  app.solid->SetColor(rgb(palette::border_strong));
   target.DrawRoundedRectangle(D2D1::RoundedRect(filter, 3.0F, 3.0F), app.solid.Get(), 1.0F);
-  app.solid->SetColor(rgb(0x4A5057));
+  app.solid->SetColor(rgb(palette::muted));
   const wchar_t* filter_text =
       app.log_filter == 1 ? L"Notifications" : app.log_filter == 2 ? L"Warnings" : L"All types";
   draw_text(target, filter_text, app.fmt_log_text.Get(),
@@ -2022,11 +2114,11 @@ void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
             app.solid.Get());
 
   // Column header.
-  const float header_top = top + 28.0F;
-  app.solid->SetColor(rgb(0xF6F7F8));
+  const float header_top = top + kLogHandleHeight + 28.0F;
+  app.solid->SetColor(rgb(palette::grid_header));
   target.FillRectangle(D2D1::RectF(0.0F, header_top, size.width, header_top + 20.0F),
                        app.solid.Get());
-  app.solid->SetColor(rgb(0x8C9299));
+  app.solid->SetColor(rgb(palette::muted));
   draw_text(target, L"TYPE", app.fmt_log_header.Get(),
             D2D1::RectF(14.0F, header_top, 90.0F, header_top + 20.0F), app.solid.Get());
   draw_text(target, L"LOG", app.fmt_log_header.Get(),
@@ -2037,7 +2129,7 @@ void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
 
   // Rows scroll inside their band: the offset is how far the operator has moved
   // away from the newest entry, and the bar below reports where that is.
-  const D2D1_RECT_F rows_area = log_rows_rect(size);
+  const D2D1_RECT_F rows_area = log_rows_rect(size, log_height);
   const float limit = log_scroll_limit(app, size);
   app.log_scroll = std::clamp(app.log_scroll, 0.0F, limit);
 
@@ -2054,16 +2146,16 @@ void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     if (y > rows_area.bottom) {
       break;
     }
-    app.solid->SetColor(entry.warning ? rgb(0xE08B3C) : rgb(0x2F7CF6));
+    app.solid->SetColor(entry.warning ? rgb(palette::warning) : rgb(palette::accent));
     target.FillEllipse(D2D1::Ellipse(D2D1::Point2F(20.0F, y + 9.0F), 3.0F, 3.0F),
                        app.solid.Get());
-    app.solid->SetColor(rgb(0x4A5057));
+    app.solid->SetColor(rgb(palette::muted));
     draw_text(target, entry.warning ? L"warn" : L"notify", app.fmt_log_text.Get(),
               D2D1::RectF(30.0F, y, 92.0F, y + 18.0F), app.solid.Get());
-    app.solid->SetColor(rgb(0x33383F));
+    app.solid->SetColor(rgb(palette::text));
     draw_text(target, entry.text, app.fmt_log_text.Get(),
               D2D1::RectF(100.0F, y, size.width - 250.0F, y + 18.0F), app.solid.Get());
-    app.solid->SetColor(rgb(0x757B83));
+    app.solid->SetColor(rgb(palette::faint));
     draw_text(target, stamp_text(entry.at), app.fmt_log_time.Get(),
               D2D1::RectF(size.width - 240.0F, y, size.width - 14.0F, y + 18.0F),
               app.solid.Get());
@@ -2074,15 +2166,15 @@ void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   // The bar is drawn after the clip so its thumb is never clipped away with the
   // rows, and only when there is something to scroll.
   if (limit > 0.0F) {
-    const D2D1_RECT_F track = log_scrollbar_rect(size);
-    app.solid->SetColor(rgb(0xF2F3F5));
+    const D2D1_RECT_F track = log_scrollbar_rect(size, log_height);
+    app.solid->SetColor(rgb(palette::chip_fill));
     target.FillRoundedRectangle(D2D1::RoundedRect(track, 3.0F, 3.0F), app.solid.Get());
     const float view = track.bottom - track.top;
     const float thumb = log_thumb_height(view, limit);
     const float travel = view - thumb;
     const float position = limit > 0.0F ? app.log_scroll / limit : 0.0F;
     const float thumb_top = track.top + travel * position;
-    app.solid->SetColor(rgb(0xC9CED4));
+    app.solid->SetColor(rgb(palette::border_strong));
     target.FillRoundedRectangle(
         D2D1::RoundedRect(D2D1::RectF(track.left, thumb_top, track.right, thumb_top + thumb),
                           3.0F, 3.0F),
@@ -2105,10 +2197,10 @@ void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
 
 void draw_page_shell(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size,
                      const wchar_t* title) {
-  const D2D1_RECT_F body = map_rect(size);
-  app.solid->SetColor(rgb(0xFCFCFD));
+  const D2D1_RECT_F body = map_rect(size, log_panel_height(app, size));
+  app.solid->SetColor(rgb(palette::card));
   target.FillRectangle(body, app.solid.Get());
-  app.solid->SetColor(rgb(0x8C9299));
+  app.solid->SetColor(rgb(palette::muted));
   draw_text(target, title, app.fmt_log_header.Get(),
             D2D1::RectF(body.left + 20.0F, body.top + 14.0F, body.right - 20.0F,
                         body.top + 32.0F),
@@ -2117,10 +2209,10 @@ void draw_page_shell(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size,
 
 void draw_row_pair(App& app, ID2D1RenderTarget& target, float left, float right, float y,
                    std::wstring_view label, std::wstring_view value) {
-  app.solid->SetColor(rgb(0x757B83));
+  app.solid->SetColor(rgb(palette::faint));
   draw_text(target, label, app.fmt_log_text.Get(),
             D2D1::RectF(left, y, left + 150.0F, y + 20.0F), app.solid.Get());
-  app.solid->SetColor(rgb(0x33383F));
+  app.solid->SetColor(rgb(palette::text));
   draw_text(target, value, app.fmt_log_text.Get(),
             D2D1::RectF(left + 158.0F, y, right, y + 20.0F), app.solid.Get());
 }
@@ -2129,7 +2221,7 @@ void draw_row_pair(App& app, ID2D1RenderTarget& target, float left, float right,
 /// window never reads the configuration itself.
 void draw_application_page(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   draw_page_shell(app, target, size, L"APPLICATION");
-  const D2D1_RECT_F body = map_rect(size);
+  const D2D1_RECT_F body = map_rect(size, log_panel_height(app, size));
   const float left = body.left + 24.0F;
   const float right = body.right - 24.0F;
   float y = body.top + 44.0F;
@@ -2163,20 +2255,20 @@ void draw_application_page(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size
 /// The Server tab: every certification body the graph holds, as a table.
 void draw_server_page(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   draw_page_shell(app, target, size, L"SERVER BODIES");
-  const D2D1_RECT_F body = map_rect(size);
+  const D2D1_RECT_F body = map_rect(size, log_panel_height(app, size));
   const float left = body.left + 24.0F;
   const float right = body.right - 24.0F;
   const float header_y = body.top + 44.0F;
   const float columns[6] = {left, left + 70.0F, left + 230.0F, left + 430.0F, left + 560.0F,
                             std::max(left + 690.0F, right - 150.0F)};
   const wchar_t* headers[6] = {L"BODY", L"MODULE", L"MACHINE", L"PORT", L"SHARD", L"CERTIFIER"};
-  app.solid->SetColor(rgb(0x8C9299));
+  app.solid->SetColor(rgb(palette::muted));
   for (int column = 0; column < 6; ++column) {
     const float next = column < 5 ? columns[column + 1] : right;
     draw_text(target, headers[column], app.fmt_log_header.Get(),
               D2D1::RectF(columns[column], header_y, next, header_y + 18.0F), app.solid.Get());
   }
-  app.solid->SetColor(rgb(0xE4E7EA));
+  app.solid->SetColor(rgb(palette::grid));
   target.DrawLine(D2D1::Point2F(left, header_y + 20.0F), D2D1::Point2F(right, header_y + 20.0F),
                   app.solid.Get(), 1.0F);
 
@@ -2193,7 +2285,7 @@ void draw_server_page(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
         node.shard.empty() ? L"-" : widen(node.shard),
         node.certifier_id == 0 ? L"root" : std::to_wstring(node.certifier_id),
     };
-    app.solid->SetColor(rgb(0x33383F));
+    app.solid->SetColor(rgb(palette::text));
     for (int column = 0; column < 6; ++column) {
       const float next = column < 5 ? columns[column + 1] : right;
       draw_text(target, values[column], app.fmt_log_text.Get(),
@@ -2202,7 +2294,7 @@ void draw_server_page(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     y += 20.0F;
   }
   if (app.snapshot.nodes.empty()) {
-    app.solid->SetColor(rgb(0x8C9299));
+    app.solid->SetColor(rgb(palette::muted));
     draw_text(target, L"The certification graph holds no bodies yet.", app.fmt_log_text.Get(),
               D2D1::RectF(left, y, right, y + 20.0F), app.solid.Get());
   }
@@ -2218,16 +2310,16 @@ void paint(App& app) {
   }
   ID2D1RenderTarget& target = *app.target.Get();
   target.BeginDraw();
-  target.Clear(rgb(0xEDEFF2));
+  target.Clear(rgb(palette::background));
 
-  const D2D1_RECT_F map = map_rect(size);
+  const D2D1_RECT_F map = map_rect(size, log_panel_height(app, size));
   if (app.page == Page::cluster) {
     if (app.map_brush) {
       target.FillRectangle(map, app.map_brush.Get());
     }
 
     // Dot grid: the reference window's faint paper texture.
-    app.solid->SetColor(rgb(0xD5D9DE));
+    app.solid->SetColor(rgb(palette::dot));
     const float step = 26.0F;
     for (float y = map.top + step; y < map.bottom; y += step) {
       for (float x = step; x < map.right; x += step) {
@@ -2244,7 +2336,7 @@ void paint(App& app) {
     target.PopAxisAlignedClip();
 
     if (app.layout.nodes.empty()) {
-      app.solid->SetColor(rgb(0x8C9299));
+      app.solid->SetColor(rgb(palette::muted));
       draw_text(target, L"Waiting for the first topology\x2026", app.fmt_node.Get(),
                 D2D1::RectF(map.left + 20.0F, (map.top + map.bottom) / 2.0F - 10.0F,
                             map.right - 20.0F, (map.top + map.bottom) / 2.0F + 10.0F),
@@ -2283,17 +2375,17 @@ void enable_per_monitor_dpi() {
   }
 }
 
-/// Light window chrome, matching the reference window. Attribute 20 (dark mode)
-/// only exists on Windows 10 1903+; 19 is the 1809 fallback. Both failures are
-/// ignored because the caption colors below still apply.
-void enable_light_title_bar(HWND window) {
-  const BOOL dark = FALSE;
+/// Dark window chrome, matching the drawing above. Attribute 20 (dark mode) only
+/// exists on Windows 10 1903+; 19 is the 1809 fallback. Both failures are ignored
+/// because the caption colors below still apply.
+void enable_dark_title_bar(HWND window) {
+  const BOOL dark = TRUE;
   if (FAILED(DwmSetWindowAttribute(window, 20, &dark, sizeof(dark)))) {
     DwmSetWindowAttribute(window, 19, &dark, sizeof(dark));
   }
-  const COLORREF caption = RGB(0xF7, 0xF8, 0xF9);
-  const COLORREF text = RGB(0x3A, 0x3F, 0x46);
-  const COLORREF border = RGB(0xD7, 0xDA, 0xDE);
+  const COLORREF caption = RGB(0x1A, 0x1E, 0x24);
+  const COLORREF text = RGB(0xE6, 0xEA, 0xEF);
+  const COLORREF border = RGB(0x2E, 0x35, 0x3D);
   DwmSetWindowAttribute(window, 35, &caption, sizeof(caption));
   DwmSetWindowAttribute(window, 36, &text, sizeof(text));
   DwmSetWindowAttribute(window, 34, &border, sizeof(border));
@@ -2314,7 +2406,7 @@ void centre_node(App& app, int body_id) {
     return;
   }
   const D2D1_SIZE_F size = client_size(app);
-  const D2D1_RECT_F map = map_rect(size);
+  const D2D1_RECT_F map = map_rect(size, log_panel_height(app, size));
   app.zoom = std::max(app.zoom, kDefaultZoom);
   app.pan.x = (map.left + map.right) / 2.0F - (placed->x + kNodeWidth / 2.0F) * app.zoom;
   app.pan.y = (map.top + map.bottom) / 2.0F - (placed->y + kNodeHeight / 2.0F) * app.zoom;
@@ -2386,7 +2478,7 @@ void toggle_hide_all(App& app) {
     app.popover_body = -1;
   }
 
-  const ActionRow row = action_row(size);
+  const ActionRow row = action_row(app, size);
   if (inside(cursor, row.start_all)) {
     app.popover_body = -1;
     start_all_modules(app);
@@ -2453,9 +2545,23 @@ void toggle_hide_all(App& app) {
 
 /// Mouse press routing for the log panel's own controls.
 [[nodiscard]] bool log_panel_click(App& app, D2D1_POINT_2F cursor, D2D1_SIZE_F size) {
-  // The bar is tested first: its track sits beside the rows, and a press on it
+  const float log_height = log_panel_height(app, size);
+
+  // The grip on the panel's top edge starts a resize, and is tested before the
+  // bar so a press there never falls through to the map behind the panel.
+  const D2D1_RECT_F grip = log_grip_rect(size, log_height);
+  if (inside(cursor, grip)) {
+    app.log_height_drag = true;
+    app.log_height_drag_origin = cursor.y;
+    app.log_height_drag_start = log_height;
+    SetCapture(app.window);
+    InvalidateRect(app.window, nullptr, FALSE);
+    return true;
+  }
+
+  // The bar is tested next: its track sits beside the rows, and a press on it
   // has to start a drag rather than fall through to the map below the panel.
-  const D2D1_RECT_F track = log_scrollbar_rect(size);
+  const D2D1_RECT_F track = log_scrollbar_rect(size, log_height);
   if (inside(cursor, track)) {
     const float limit = log_scroll_limit(app, size);
     app.log_scroll = log_scroll_for_pointer(track, cursor.y, limit);
@@ -2466,13 +2572,13 @@ void toggle_hide_all(App& app) {
     InvalidateRect(app.window, nullptr, FALSE);
     return true;
   }
-  if (inside(cursor, log_search_rect(size))) {
+  if (inside(cursor, log_search_rect(size, log_height))) {
     app.log_search_focused = true;
     SetFocus(app.window);
     InvalidateRect(app.window, nullptr, FALSE);
     return true;
   }
-  if (inside(cursor, log_filter_rect(size))) {
+  if (inside(cursor, log_filter_rect(size, log_height))) {
     app.log_filter = (app.log_filter + 1) % 3;
     InvalidateRect(app.window, nullptr, FALSE);
     return true;
@@ -2519,7 +2625,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
 
       app->worker = std::thread([app] { worker_main(*app); });
       SetTimer(window, kClockTimer, 1000, nullptr);
-      enable_light_title_bar(window);
+      enable_dark_title_bar(window);
       return 0;
     }
     case WM_DESTROY:
@@ -2694,11 +2800,21 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       if (app == nullptr) {
         break;
       }
+      if (app->log_height_drag) {
+        // Dragging the grip up grows the panel: the height is the distance from
+        // the pointer to the bottom edge, clamped by `log_panel_height`.
+        const D2D1_SIZE_F size = client_size(*app);
+        const float moved = mouse_point(*app, lparam).y - app->log_height_drag_origin;
+        app->log_height = std::max(kLogHeightCollapsed, app->log_height_drag_start - moved);
+        app->log_height = log_panel_height(*app, size);
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+      }
       if (app->log_drag) {
         const D2D1_SIZE_F size = client_size(*app);
-        app->log_scroll = log_scroll_for_pointer(log_scrollbar_rect(size),
-                                                 mouse_point(*app, lparam).y,
-                                                 log_scroll_limit(*app, size));
+        app->log_scroll = log_scroll_for_pointer(
+            log_scrollbar_rect(size, log_panel_height(*app, size)),
+            mouse_point(*app, lparam).y, log_scroll_limit(*app, size));
         InvalidateRect(window, nullptr, FALSE);
         return 0;
       }
@@ -2732,7 +2848,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           InvalidateRect(window, nullptr, FALSE);
         }
         const bool popover_open = popover_geometry(*app, size, popover);
-        const int pill = popover_open ? -1 : action_pill_at(*app, action_row(size), cursor);
+        const int pill = popover_open ? -1 : action_pill_at(*app, action_row(*app, size), cursor);
         if (pill != app->action_hot) {
           app->action_hot = pill;
           InvalidateRect(window, nullptr, FALSE);
@@ -2781,7 +2897,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           InvalidateRect(window, nullptr, FALSE);
           return 0;
         }
-        const D2D1_RECT_F pill = zoom_pill(size);
+        const D2D1_RECT_F pill = zoom_pill(*app, size);
         if (inside(cursor, pill)) {
           if (cursor.x < pill.left + 26.0F) {
             app->zoom = std::clamp(app->zoom / 1.12F, kMinZoom, kMaxZoom);
@@ -2796,7 +2912,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           InvalidateRect(window, nullptr, FALSE);
           return 0;
         }
-        if (cursor.y < map_rect(size).top) {
+        if (cursor.y < map_rect(size, log_panel_height(*app, size)).top) {
           return 0;
         }
         app->log_search_focused = false;
@@ -2820,6 +2936,15 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           app->log_drag = false;
           InvalidateRect(window, nullptr, FALSE);
         }
+        if (app->log_height_drag) {
+          app->log_height_drag = false;
+          // The fit is computed against the map, so a resize of the log must refit
+          // a view the operator has not taken manual control of.
+          if (!app->manual_view) {
+            fit_view(*app);
+          }
+          InvalidateRect(window, nullptr, FALSE);
+        }
         const bool was_dragging = app->dragging;
         app->dragging = false;
         if (was_dragging && !app->drag_moved) {
@@ -2839,10 +2964,26 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       }
       break;
     case WM_LBUTTONDBLCLK:
-      if (app != nullptr && hit_test(*app, mouse_point(*app, lparam)) < 0) {
-        fit_view(*app);
-        app->manual_view = false;
-        InvalidateRect(window, nullptr, FALSE);
+      if (app != nullptr) {
+        const D2D1_SIZE_F size = client_size(*app);
+        const D2D1_POINT_2F cursor = mouse_point(*app, lparam);
+        // A double click on the grip toggles the panel between its collapsed and
+        // expanded heights, so the log can be read without hunting for the edge.
+        if (inside(cursor, log_grip_rect(size, log_panel_height(*app, size)))) {
+          const bool expanded = log_panel_height(*app, size) > kLogHeightCollapsed;
+          app->log_height = expanded ? kLogHeightCollapsed : kLogHeightExpanded;
+          app->log_height = log_panel_height(*app, size);
+          if (!app->manual_view) {
+            fit_view(*app);
+          }
+          InvalidateRect(window, nullptr, FALSE);
+          return 0;
+        }
+        if (hit_test(*app, cursor) < 0) {
+          fit_view(*app);
+          app->manual_view = false;
+          InvalidateRect(window, nullptr, FALSE);
+        }
       }
       return 0;
     case WM_MOUSEWHEEL:
@@ -2856,7 +2997,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         // The wheel belongs to the log panel while the pointer is over it, so a
         // long log is readable without losing the map's zoom position.
         const D2D1_SIZE_F size = client_size(*app);
-        if (cursor.y >= size.height - kLogHeight) {
+        if (cursor.y >= size.height - log_panel_height(*app, size)) {
           const float limit = log_scroll_limit(*app, size);
           if (limit > 0.0F) {
             app->log_scroll =
@@ -2880,6 +3021,21 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       if (LOWORD(lparam) == HTCLIENT && app != nullptr && app->dragging) {
         SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
         return TRUE;
+      }
+      if (LOWORD(lparam) == HTCLIENT && app != nullptr) {
+        // The log grip is a horizontal resize target, so the pointer says so
+        // wherever the grip band is.
+        POINT client{};
+        GetCursorPos(&client);
+        ScreenToClient(window, &client);
+        const float scale = 96.0F / static_cast<float>(app->dpi == 0 ? 96 : app->dpi);
+        const D2D1_POINT_2F cursor = D2D1::Point2F(static_cast<float>(client.x) * scale,
+                                                   static_cast<float>(client.y) * scale);
+        const D2D1_SIZE_F size = client_size(*app);
+        if (inside(cursor, log_grip_rect(size, log_panel_height(*app, size)))) {
+          SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+          return TRUE;
+        }
       }
       break;
     case WM_KEYDOWN:

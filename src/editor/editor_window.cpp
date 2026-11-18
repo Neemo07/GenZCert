@@ -87,20 +87,27 @@ constexpr std::array<FormRow, 7> kFormRows{{
   return D2D1::ColorF(value, alpha);
 }
 
+/// Dark theme, applied by swapping these values. The names describe the role, so
+/// a reading of the drawing code does not have to change with the theme.
 namespace palette {
-constexpr std::uint32_t background = 0xF1F3F6;
-constexpr std::uint32_t sidebar = 0xFBFCFD;
-constexpr std::uint32_t card = 0xFFFFFF;
-constexpr std::uint32_t border = 0xE2E6EB;
-constexpr std::uint32_t border_strong = 0xC3CBD4;
-constexpr std::uint32_t text = 0x1F2429;
-constexpr std::uint32_t muted = 0x6C7480;
-constexpr std::uint32_t faint = 0x9AA2AC;
-constexpr std::uint32_t accent = 0x2F7CF6;
-constexpr std::uint32_t accent_soft = 0xE8F0FE;
-constexpr std::uint32_t accent_hover = 0x3D88F7;
-constexpr std::uint32_t danger = 0xC0392B;
-constexpr std::uint32_t grid_header = 0xF5F7FA;
+constexpr std::uint32_t background = 0x14171B;
+constexpr std::uint32_t sidebar = 0x1A1E24;
+constexpr std::uint32_t card = 0x21262D;
+constexpr std::uint32_t border = 0x2E353D;
+constexpr std::uint32_t border_strong = 0x414A55;
+constexpr std::uint32_t text = 0xE6EAEF;
+constexpr std::uint32_t muted = 0x9AA4B0;
+constexpr std::uint32_t faint = 0x6E7885;
+constexpr std::uint32_t accent = 0x4D93FF;
+constexpr std::uint32_t accent_soft = 0x243349;
+constexpr std::uint32_t accent_hover = 0x6BA6FF;
+constexpr std::uint32_t danger = 0xE06A5A;
+constexpr std::uint32_t grid_header = 0x272D35;
+/// A disabled control's fill, and the hover tint of a secondary button.
+constexpr std::uint32_t disabled_fill = 0x272D35;
+constexpr std::uint32_t secondary_hover = 0x2A313A;
+/// Label on an accent-filled control.
+constexpr std::uint32_t on_accent = 0xFFFFFF;
 }  // namespace palette
 
 /// Declares this process DPI aware, once, before any window exists. Without it the
@@ -1647,16 +1654,16 @@ void draw_sidebar(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
 
 void draw_button(App& app, ID2D1RenderTarget& target, const D2D1_RECT_F& box,
                  std::wstring_view label, bool primary, bool hot, bool enabled) {
-  const std::uint32_t fill = !enabled ? 0xEDEFF2
+  const std::uint32_t fill = !enabled ? palette::disabled_fill
                                       : primary ? (hot ? palette::accent_hover : palette::accent)
-                                                : (hot ? 0xF2F5F9 : palette::card);
+                                                : (hot ? palette::secondary_hover : palette::card);
   app.solid->SetColor(rgb(fill));
   target.FillRoundedRectangle(D2D1::RoundedRect(box, 6.0F, 6.0F), app.solid.Get());
   app.solid->SetColor(primary && enabled ? rgb(palette::accent)
                                          : rgb(enabled ? palette::border_strong : palette::border));
   target.DrawRoundedRectangle(D2D1::RoundedRect(box, 6.0F, 6.0F), app.solid.Get(), 1.0F);
   app.solid->SetColor(!enabled ? rgb(palette::faint)
-                               : primary ? rgb(0xFFFFFF) : rgb(palette::text));
+                               : primary ? rgb(palette::on_accent) : rgb(palette::text));
   const std::wstring text(label);
   draw_text(target, text, app.fmt_button.Get(), box, app.solid.Get());
 }
@@ -2543,14 +2550,17 @@ void move_focus(App& app, bool backwards) {
   return reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
 }
 
-void enable_light_title_bar(HWND window) {
-  const BOOL dark = FALSE;
+/// Dark window chrome, matching the drawing above. Attribute 20 (dark mode) only
+/// exists on Windows 10 1903+; 19 is the 1809 fallback. Both failures are ignored
+/// because the caption colors below still apply.
+void enable_dark_title_bar(HWND window) {
+  const BOOL dark = TRUE;
   if (FAILED(DwmSetWindowAttribute(window, 20, &dark, sizeof(dark)))) {
     DwmSetWindowAttribute(window, 19, &dark, sizeof(dark));
   }
-  const COLORREF caption = RGB(0xF7, 0xF8, 0xF9);
-  const COLORREF text = RGB(0x3A, 0x3F, 0x46);
-  const COLORREF border = RGB(0xD7, 0xDA, 0xDE);
+  const COLORREF caption = RGB(0x1A, 0x1E, 0x24);
+  const COLORREF text = RGB(0xE6, 0xEA, 0xEF);
+  const COLORREF border = RGB(0x2E, 0x35, 0x3D);
   DwmSetWindowAttribute(window, 35, &caption, sizeof(caption));
   DwmSetWindowAttribute(window, 36, &text, sizeof(text));
   DwmSetWindowAttribute(window, 34, &border, sizeof(border));
@@ -2698,7 +2708,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       SetTimer(window, kCaretTimer, 530, nullptr);
       SetTimer(window, kServerTimer, 1000, nullptr);
       app->server_running = server_running_now();
-      enable_light_title_bar(window);
+      enable_dark_title_bar(window);
       return 0;
     }
     case WM_DESTROY:

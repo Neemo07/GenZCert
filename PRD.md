@@ -342,12 +342,13 @@ Shard update validation:
   preallocates (D-25). Modules `SR_Client`, `ServiceManager`, `JmxMsgSvr`,
   `JmxMessenger`, and `SMC` are hidden by default, compared case-insensitively.
   Siblings are ordered by module name then body id.
-- The window is a light-theme layout: a five-entry tab strip (`Application`,
+- The window is a dark-theme layout: a five-entry tab strip (`Application`,
   `Server`, `Setting`, `CERTIFICATION / CLUSTER CONTROL`, `Reload`), a sampling strip
   with the body and cord counters plus a one-sample-per-second trace on a fixed 120
-  ceiling, the dotted map, a zoom pill, and a log panel at the bottom that mirrors
-  every log line the process writes. All five strip entries are flat text tabs in
-  one style: the active one is filled with a light grey and its text in the accent
+  ceiling, the dotted map, a zoom pill, and a resizable log panel at the bottom that
+  mirrors every log line the process writes. Every colour comes from the palette
+  (D-36). All five strip entries are flat text tabs in
+  one style: the active one is filled with a raised surface and its text in the accent
   blue, a hovered one takes a lighter tint, and none carries an icon or an accent
   cap (D-26). `Setting` is an action, not a page: it opens
   `GenZCertConfigEditor.exe` from this binary's folder and brings the running editor
@@ -362,7 +363,7 @@ Shard update validation:
   the pill, pans by dragging or with the arrow keys, and re-centres with `F` or the
   pill centre.
 - A module's screen is lit only while this window has its process running; the lit
-  screen is the lighter state and a stopped module stays dark, as in the reference
+  screen is the brighter state and a stopped module stays dim, as in the reference
   map. The exception is the certification body itself: its monitor is lit from the
   first frame, because this process is that module (D-20). Clicking a node selects it and opens
   a card with the machine, module, shard and division, plus `Browse`, `Start`,
@@ -401,6 +402,8 @@ Shard update validation:
 - A failed startup never blanks the window: the built-in demo topology is drawn and
   the log panel carries the driver diagnostic. The certification connection's login
   timeout is capped at 5 seconds.
+- The log panel resizes from the grip on its top edge, and its rows are newest-first
+  so the latest line is always the top row (D-36).
 - Closing the window is the only shutdown path: it stops the tick loop, sets the
   certification body state to `exit`, then stops the certification and billing
   listeners, and returns 0.
@@ -496,6 +499,7 @@ remaining, lock, and framing.
 | D-33 | A frame that sets the encrypted flag in a session without Blowfish is rejected with `SecurityException` | Found by the out-of-tree fuzz harness `tools/fuzz` (T1). The size word is re-read after framing, and only the Blowfish branch rewrites it to its plain length, so a plaintext session kept bit 15 set and handed an oversized length to `Packet(...)`. That escaped as `std::out_of_range` and was caught by `ServerInterface::OnReceive`, which logged the error and dropped the connection; the observable outcome is unchanged, but the rejection now lives in the decoder's documented exception type. No wire byte, opcode, or accepted frame changes. |
 | D-34 | A `0x600D` frame shorter than the mode header it declares is rejected with `SecurityException` | Found by the same harness. A declared body of zero bytes made the mode read run off an empty packet, and mode 1 with fewer than five body bytes made the two following `read_ushort` calls run off the end; both surfaced as the packet layer's `std::out_of_range`. The decoder now checks the declared length before each read group and raises `SecurityManager::Recv->Truncated 0x600D packet.`. Frames a peer could meaningfully send are unchanged, and the connection was dropped in every case before and after. |
 | D-35 | A `0x5000` frame shorter than the fields its flag byte announces is rejected with `SecurityException` | Found by the same harness. A flag byte of `0x02` (Blowfish), `0x04` (security bytes), or `0x08` (handshake) without the bytes behind it made `read_ulong`/`read_uint` run past the body and raise `std::out_of_range`; the client-role response frame had the same gap. Both roles now check the body length against the announced field set first and raise `SecurityManager::Handshake->Truncated handshake packet.`. A complete handshake is unchanged, and the connection was dropped in every case before and after. |
+| D-36 | Both windows are dark: the dashboard and the configuration editor share one dark palette, and the dashboard's log panel resizes | Owner request. Every colour the two windows draw comes from a named `palette` namespace in each source file, so changing the theme is changing values and no drawing code names a literal. The dashboard's map gradient, dot grid, node monitors, tab strip, metric strip, popover card, action pills, and log panel all read from that palette, and the title bar switches to the dark caption colours (DWM attribute 20, with 19 for Windows 10 1809, plus the Windows 11 caption, text, and border attributes). The log panel gains an 8 px grip band on its top edge: dragging it changes the panel's height, a double click toggles between the collapsed height (the previous 158 px plus the grip) and 460 px, and the pointer shows a vertical resize cursor over it. The height is clamped whenever it is read so the map always keeps at least 160 px, and every rectangle that lays out against the panel (map, search field, filter, column header, rows, scroll bar, grip) is computed from that current height, so nothing can overlap. The log is newest-first: `push_log` inserts at the front and the panel draws from the first element down, so the newest line is the top row. The editor's Database success dialogs all read `The database modifications have been successfully applied.`. No packet, database, or configuration behavior changes. |
 
 Bug compatibility is intentional: `0x631C` produces no reply; `0x6003` does not
 compare the requested IP with the socket peer (TODO in the original); the

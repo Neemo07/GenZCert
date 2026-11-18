@@ -179,7 +179,8 @@ CellWriteReport write_cell(replace::common::db::OdbcConnection& connection,
       return CellWriteReport{WriteOutcome::row_changed,
                              "Nothing was written: the row no longer matches."};
     }
-    return CellWriteReport{WriteOutcome::written, "Cell updated."};
+    return CellWriteReport{WriteOutcome::written,
+                           "The database modifications have been successfully applied."};
   } catch (const OdbcError& error) {
     return CellWriteReport{WriteOutcome::rejected,
                            std::string("Write failed: ") + error.what()};
@@ -241,7 +242,7 @@ InsertReport insert_row(replace::common::db::OdbcConnection& connection,
     // operator's to fix, so the message is shown rather than thrown.
     return InsertReport{false, std::string("Insert failed: ") + error.what()};
   }
-  return InsertReport{true, "Row inserted."};
+  return InsertReport{true, "The database modifications have been successfully applied."};
 }
 
 std::string maintenance_statement(MaintenanceAction action) {
@@ -313,7 +314,7 @@ MaintenanceReport run_maintenance(replace::common::db::OdbcConnection& connectio
   } catch (const OdbcError& error) {
     return MaintenanceReport{false, std::string("The procedure reported: ") + error.what()};
   }
-  return MaintenanceReport{true, "The procedure ran."};
+  return MaintenanceReport{true, "The database modifications have been successfully applied."};
 }
 
 }  // namespace replace::editor
