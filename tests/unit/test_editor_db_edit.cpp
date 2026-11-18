@@ -28,6 +28,13 @@ TEST_CASE("Every table the editor opens has a key to identify a row") {
     const TableSpec spec = table_spec(name);
     CHECK(spec.name == name);
     CHECK(!spec.key_columns.empty());
+    // The shipped `database/SRO_CERTIFICATION.sql` declares `nID` as the primary
+    // key of every table but the composite one, so a spec naming anything else
+    // would leave every cell editable and every write pointing at a column that
+    // does not exist.
+    if (name != "FarmContent") {
+      CHECK_EQ(spec.key_columns[0], std::string("nID"));
+    }
   }
 
   // FarmContent is the one composite key, and it must keep both parts.
@@ -41,16 +48,16 @@ TEST_CASE("An unknown table has no key, so it cannot be written") {
   const TableSpec spec = table_spec("NotATable");
   CHECK(spec.key_columns.empty());
 
-  const std::vector<std::string> columns{"ID", "Name"};
+  const std::vector<std::string> columns{"nID", "Name"};
   CHECK(update_statement(spec, "Name", columns) == std::nullopt);
 }
 
 TEST_CASE("An update statement parameterises the value and the key") {
   const TableSpec spec = table_spec("ServerBody");
-  const std::vector<std::string> columns{"ID", "ModuleType"};
+  const std::vector<std::string> columns{"nID", "ModuleType"};
   const std::optional<std::string> sql = update_statement(spec, "ModuleType", columns);
   CHECK(sql.has_value());
-  CHECK_EQ(*sql, std::string("UPDATE [ServerBody] SET [ModuleType] = ? WHERE [ID] = ?"));
+  CHECK_EQ(*sql, std::string("UPDATE [ServerBody] SET [ModuleType] = ? WHERE [nID] = ?"));
 }
 
 TEST_CASE("A composite key produces two equality terms") {
@@ -64,14 +71,14 @@ TEST_CASE("A composite key produces two equality terms") {
 
 TEST_CASE("Key columns are not editable") {
   const TableSpec spec = table_spec("Shard");
-  const std::vector<std::string> columns{"ID", "MaxUser"};
-  CHECK(update_statement(spec, "ID", columns) == std::nullopt);
-  CHECK(update_statement(spec, "MaxUser", columns).has_value());
+  const std::vector<std::string> columns{"nID", "nMaxUser"};
+  CHECK(update_statement(spec, "nID", columns) == std::nullopt);
+  CHECK(update_statement(spec, "nMaxUser", columns).has_value());
 }
 
 TEST_CASE("A column the result set does not carry is refused") {
   const TableSpec spec = table_spec("Shard");
-  const std::vector<std::string> columns{"ID", "MaxUser"};
+  const std::vector<std::string> columns{"nID", "nMaxUser"};
   CHECK(update_statement(spec, "NotAColumn", columns) == std::nullopt);
 }
 
@@ -79,8 +86,8 @@ TEST_CASE("A cell cannot inject SQL through its column name") {
   // The column is validated against the result set, so a hostile name never
   // reaches the statement even though identifiers are bracket-quoted.
   const TableSpec spec = table_spec("Shard");
-  const std::vector<std::string> columns{"ID", "MaxUser"};
-  CHECK(update_statement(spec, "MaxUser; DROP TABLE Shard", columns) == std::nullopt);
+  const std::vector<std::string> columns{"nID", "nMaxUser"};
+  CHECK(update_statement(spec, "nMaxUser; DROP TABLE Shard", columns) == std::nullopt);
 }
 
 TEST_CASE("The NULL sentinel is recognised exactly") {

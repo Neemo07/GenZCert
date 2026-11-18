@@ -285,8 +285,10 @@ build\msvc-debug\Debug\GenZCertConfigEditor.exe
   like a text box — click to place the caret, Ctrl+A, Ctrl+C, Ctrl+V, Backspace,
   Delete, and Shift+arrow/Home/End to select — and a paste replaces the selection
   instead of appending. A confirmation dialog names the table, column, old value,
-  and new value, and the update is a parameterised `UPDATE`. Primary-key columns are
-  read-only, an emptied
+  and new value, and the update is a parameterised `UPDATE`. A primary-key cell
+  opens in a read-only box: click to place the caret, drag or double-click to
+  select, and Ctrl+A/Ctrl+C to copy the id, while typing and pasting are ignored
+  and Enter or Escape just closes it (PRD D-42). An emptied
   cell becomes `NULL`, and a row that changed after it was read is refused rather
   than overwritten (PRD D-24). The footer reports the result, including a foreign-key
   violation.

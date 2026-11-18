@@ -211,6 +211,11 @@ struct App final {
   /// Selection anchor of the cell draft, the same way the form fields keep one,
   /// so a paste replaces the selected run instead of appending to it.
   std::size_t grid_anchor = 0;
+  /// True while the open cell is a key column of a loaded row. Such a cell cannot
+  /// be written, but it still selects and copies like the connection inputs, so
+  /// `grid_edit` holds its value while every key that would change the draft is
+  /// ignored.
+  bool grid_read_only = false;
   /// Confirmation dialog the operator must answer before a write lands.
   bool confirming_write = false;
   std::string pending_write;
@@ -1216,6 +1221,7 @@ void disconnect_database(App& app) {
   app.grid_row = -1;
   app.grid_column = -1;
   app.grid_edit.clear();
+  app.grid_read_only = false;
   app.pending_row = -1;
   app.database_note = "Not connected.";
   set_status(app, false, "Disconnected.");
@@ -1254,8 +1260,9 @@ void disconnect_database(App& app) {
 }
 
 /// Starts editing the cell under the pointer, unless the column is a key column:
-/// a primary key is not editable, because rewriting one would orphan every row
-/// that references it.
+/// a primary key is not writable, because rewriting one would orphan every row
+/// that references it. A key cell still opens, in read-only mode, so its value can
+/// be selected and copied like the connection inputs.
 void begin_cell_edit(App& app, int row, int column) {
   const auto& columns = app.table.columns;
   if (column < 0 || static_cast<std::size_t>(column) >= columns.size()) {
@@ -1266,15 +1273,15 @@ void begin_cell_edit(App& app, int row, int column) {
   // and a table without an identity column needs it. Only a *loaded* row keeps
   // its key read-only, because changing it would orphan the rows that point at it.
   const bool pending = row == app.pending_row;
-  if (!pending &&
-      std::find(spec.key_columns.begin(), spec.key_columns.end(),
-                columns[static_cast<std::size_t>(column)]) != spec.key_columns.end()) {
+  app.grid_read_only =
+      !pending && std::find(spec.key_columns.begin(), spec.key_columns.end(),
+                            columns[static_cast<std::size_t>(column)]) != spec.key_columns.end();
+  if (app.grid_read_only) {
     set_status(app, false,
                spec.key_columns.size() > 1
-                   ? "Key columns are read-only; edit any other cell."
+                   ? "Key columns are read-only; select one to copy its value."
                    : "The " + columns[static_cast<std::size_t>(column)] +
-                         " key is read-only; edit any other cell.");
-    return;
+                         " key is read-only; select it to copy its value.");
   }
 
   app.grid_row = row;
@@ -1300,6 +1307,7 @@ void cancel_cell_edit(App& app) {
   app.grid_edit.clear();
   app.grid_caret = 0;
   app.grid_anchor = 0;
+  app.grid_read_only = false;
 }
 
 /// Values of the row being edited that identify it, in key order.
@@ -1337,6 +1345,12 @@ void cancel_cell_edit(App& app) {
 /// path, and every attempt is logged with the old and the new value so a change
 /// can be traced afterwards.
 void commit_cell_edit(App& app) {
+  // A read-only key cell has nothing to write: closing it is the whole commit.
+  if (app.grid_read_only) {
+    cancel_cell_edit(app);
+    set_status(app, false, "Read-only key cell closed.");
+    return;
+  }
   if (app.grid_row < 0 || app.grid_column < 0 || !app.database) {
     cancel_cell_edit(app);
     return;
@@ -1978,6 +1992,25 @@ void draw_form(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   return widths;
 }
 
+/// Screen rectangle of one grid cell, computed the same way the row loop paints
+/// it, so a press, a drag, and the painted highlight all agree. `area` is the
+/// grid's own rectangle, which the caller already has.
+[[nodiscard]] D2D1_RECT_F grid_cell_rect(const App& app, const D2D1_RECT_F& area, int row,
+                                         int column) {
+  const std::vector<float> widths = grid_column_widths(app);
+  const auto index = static_cast<std::size_t>(column);
+  if (column < 0 || index >= widths.size()) {
+    return {};
+  }
+  float x = area.left + 8.0F - app.grid_scroll;
+  for (std::size_t previous = 0; previous < index; ++previous) {
+    x += widths[previous];
+  }
+  const float y =
+      area.top + kGridHeaderHeight - app.grid_vscroll + static_cast<float>(row) * kGridRowHeight;
+  return D2D1::RectF(x, y, x + widths[index], y + kGridRowHeight);
+}
+
 /// Label of a database-page input.
 [[nodiscard]] const wchar_t* db_field_label(int index) {
   switch (static_cast<DbField>(index)) {
@@ -2278,17 +2311,21 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
       target.FillRectangle(D2D1::RectF(area.left, y, area.right, y + kGridRowHeight),
                            app.solid.Get());
     }
-    float cell_x = area.left + 8.0F - app.grid_scroll;
     for (std::size_t column = 0; column < columns && column < app.table.rows[index].size();
          ++column) {
+      const D2D1_RECT_F raw =
+          grid_cell_rect(app, area, static_cast<int>(index), static_cast<int>(column));
       const D2D1_RECT_F cell =
-          D2D1::RectF(cell_x + 4.0F, y, cell_x + widths[column] - 2.0F, y + kGridRowHeight);
+          D2D1::RectF(raw.left + 4.0F, raw.top, raw.right - 2.0F, raw.bottom);
       if (editing_row && app.grid_column == static_cast<int>(column)) {
-        // The edited cell shows the draft text over a white box, so the operator
-        // sees exactly what will be written.
-        app.solid->SetColor(rgb(palette(app).card));
+        // An editable cell shows the draft over a white box, so the operator sees
+        // exactly what will be written. A read-only key cell keeps the header
+        // colour behind a muted border, so it reads as selectable, not writable.
+        app.solid->SetColor(
+            rgb(app.grid_read_only ? palette(app).grid_header : palette(app).card));
         target.FillRectangle(cell, app.solid.Get());
-        app.solid->SetColor(rgb(palette(app).accent));
+        app.solid->SetColor(
+            rgb(app.grid_read_only ? palette(app).muted : palette(app).accent));
         target.DrawRectangle(cell, app.solid.Get(), 1.0F);
         // Selected run of the draft, drawn before the text so the glyphs stay on
         // top of the highlight, exactly as the form and connection fields do it.
@@ -2333,7 +2370,6 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
                     app.solid.Get());
         }
       }
-      cell_x += widths[column];
     }
     y += kGridRowHeight;
   }
@@ -2718,9 +2754,10 @@ void move_focus(App& app, bool backwards) {
 }
 
 /// Caret position for a click at `x`, approximated by the measured prefix width.
-/// Shared by the form fields and the database page's connection inputs, which hold
-/// their text in different places.
+/// Shared by the form fields, the database page's connection inputs, and the grid
+/// cells, which inset their text and choose their format differently.
 [[nodiscard]] std::size_t caret_for_text(App& app, const std::wstring& text,
+                                         IDWriteTextFormat* format, float inset,
                                          const D2D1_RECT_F& box, float x) {
   if (text.empty() || app.dwrite == nullptr) {
     return 0;
@@ -2729,12 +2766,12 @@ void move_focus(App& app, bool backwards) {
     ComPtr<IDWriteTextLayout> layout;
     DWRITE_TEXT_METRICS metrics{};
     if (FAILED(app.dwrite->CreateTextLayout(text.data(), static_cast<UINT32>(length),
-                                            app.fmt_field.Get(), 4096.0F, kBoxHeight,
+                                            format, 4096.0F, kBoxHeight,
                                             layout.GetAddressOf())) ||
         FAILED(layout->GetMetrics(&metrics))) {
       return text.size();
     }
-    if (box.left + 10.0F + metrics.widthIncludingTrailingWhitespace > x) {
+    if (box.left + inset + metrics.widthIncludingTrailingWhitespace > x) {
       return length - 1;
     }
   }
@@ -2743,8 +2780,9 @@ void move_focus(App& app, bool backwards) {
 
 /// Caret position for a click in a form field.
 [[nodiscard]] std::size_t caret_for_click(App& app, Field field, const D2D1_RECT_F& box,
-                                           float x) {
-  return caret_for_text(app, widen_utf8(app.form.text(field)), box, x);
+                                          float x) {
+  return caret_for_text(app, widen_utf8(app.form.text(field)), app.fmt_field.Get(), 10.0F,
+                        box, x);
 }
 
 // ---------------------------------------------------------------------------
@@ -2844,6 +2882,7 @@ void toggle_theme(App& app) {
     if (db_index >= 0) {
       app.db_field = db_index;
       place_db_caret(app, caret_for_text(app, widen_utf8(db_field_text(app, db_index)),
+                                         app.fmt_field.Get(), 10.0F,
                                          db_field_rect(size, db_index), cursor.x));
       app.selecting = true;
       SetCapture(app.window);
@@ -2907,6 +2946,18 @@ void toggle_theme(App& app) {
       }
       if (app.grid_row < 0) {
         begin_cell_edit(app, row, column);
+      }
+      // A read-only key cell behaves like a text box: the press puts the caret
+      // where it landed and arms a drag, so the value can be selected with the
+      // pointer and copied. An editable cell keeps its draft caret, because the
+      // operator is about to type over the value rather than read it.
+      if (app.grid_read_only && app.grid_row >= 0 && app.grid_column >= 0) {
+        place_grid_caret(app, caret_for_text(app, app.grid_edit, app.fmt_grid.Get(), 4.0F,
+                                            grid_cell_rect(app, grid_area(size), app.grid_row,
+                                                           app.grid_column),
+                                            cursor.x));
+        app.selecting = true;
+        SetCapture(app.window);
       }
       InvalidateRect(app.window, nullptr, FALSE);
       return true;
@@ -3061,6 +3112,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             InvalidateRect(window, nullptr, FALSE);
             return 0;
           }
+          // A read-only key cell takes no text: only the Enter and Escape above
+          // apply, so nothing can turn its value into a draft to be written.
+          if (app->grid_read_only) {
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          }
           if (wparam == L'\b') {
             if (!grid_selection_of(*app).empty()) {
               replace_grid_selection(*app, {});
@@ -3133,6 +3190,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
               select_all_grid(*app);
             } else if (wparam == 'C') {
               static_cast<void>(copy_to_clipboard(window, grid_selected_text(*app)));
+            } else if (app->grid_read_only) {
+              // Nothing is pasted into a key cell: it is read-only, so the
+              // clipboard is left alone rather than silently changing the draft.
             } else if (const std::wstring clipboard = paste_from_clipboard(window);
                        !clipboard.empty()) {
               replace_grid_selection(*app, clipboard);
@@ -3167,11 +3227,14 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         }
         if (app->grid_row >= 0) {
           switch (wparam) {
-            case VK_ESCAPE:
+            case VK_ESCAPE: {
+              const bool read_only = app->grid_read_only;
               cancel_cell_edit(*app);
-              set_status(*app, false, "Edit cancelled.");
+              set_status(*app, false,
+                         read_only ? "Read-only key cell closed." : "Edit cancelled.");
               InvalidateRect(window, nullptr, FALSE);
               return 0;
+            }
             case VK_RETURN:
               commit_cell_edit(*app);
               InvalidateRect(window, nullptr, FALSE);
@@ -3215,6 +3278,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
               InvalidateRect(window, nullptr, FALSE);
               return 0;
             case VK_DELETE:
+              if (app->grid_read_only) {
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+              }
               if (!grid_selection_of(*app).empty()) {
                 replace_grid_selection(*app, {});
               } else if (app->grid_caret < app->grid_edit.size()) {
@@ -3468,8 +3535,21 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         if (app->selecting && app->page == Page::database && app->db_field >= 0) {
           const D2D1_RECT_F box = db_field_rect(size, app->db_field);
           app->db_caret = caret_for_text(*app, widen_utf8(db_field_text(*app, app->db_field)),
-                                         box, cursor.x);
+                                         app->fmt_field.Get(), 10.0F, box, cursor.x);
           clamp_db_caret(*app);
+          InvalidateRect(window, nullptr, FALSE);
+        }
+
+        // The same drag on a read-only key cell: the anchor stays where the press
+        // put it and the caret follows the pointer, clamped to the value.
+        if (app->selecting && app->page == Page::database && app->grid_read_only &&
+            app->grid_row >= 0 && app->grid_column >= 0) {
+          const D2D1_RECT_F cell =
+              grid_cell_rect(*app, grid_area(size), app->grid_row, app->grid_column);
+          app->grid_caret =
+              std::min(caret_for_text(*app, app->grid_edit, app->fmt_grid.Get(), 4.0F, cell,
+                                      cursor.x),
+                       app->grid_edit.size());
           InvalidateRect(window, nullptr, FALSE);
         }
 
@@ -3595,6 +3675,14 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       const int db_index = app->page == Page::database ? db_field_at(size, cursor) : -1;
       if (db_index < 0) {
         handle_press(*app, window, cursor);
+        // A double click on a grid cell selects the whole value, the same gesture
+        // the connection inputs answer to.
+        if (app->grid_row >= 0) {
+          select_all_grid(*app);
+          app->selecting = true;
+          SetCapture(window);
+          InvalidateRect(window, nullptr, FALSE);
+        }
         return 0;
       }
       if (GetFocus() != window) {

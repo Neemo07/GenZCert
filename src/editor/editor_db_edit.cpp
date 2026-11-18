@@ -52,12 +52,12 @@ void open_browse_connection(replace::common::db::OdbcConnection& connection,
 
 TableSpec table_spec(std::string_view name) {
   // Keys as the schema declares them. `FarmContent` is keyed by its two ids and
-  // every other table by `ID`; `ServerCord` is a graph edge, so its key is its own
+  // every other table by `nID`; `ServerCord` is a graph edge, so its key is its own
   // id rather than the pair it connects.
   if (name == "Module" || name == "Content" || name == "Division" || name == "Farm" ||
       name == "Shard" || name == "ServerMachine" || name == "ServerBody" ||
       name == "ServerCord") {
-    return TableSpec{std::string(name), {"ID"}};
+    return TableSpec{std::string(name), {"nID"}};
   }
   if (name == "FarmContent") {
     return TableSpec{std::string(name), {"FarmID", "ContentID"}};
