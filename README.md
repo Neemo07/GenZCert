@@ -38,7 +38,31 @@ cmake --build --preset msvc-debug
 ctest --preset msvc-debug
 ```
 
-Presets write to `build/<preset>` (for example `build/msvc-debug`).
+Presets write to `build/<preset>` (for example `build/msvc-debug`). The folder
+holding the binaries holds the two executables and `Config/` and nothing else:
+static libraries and symbol files go to `build/<preset>/obj/<config>/`, because
+they are link-time intermediates and nothing at run time reads them (PRD D-38).
+
+### Copyable output
+
+```powershell
+cmake --build --preset msvc-release --target dist
+```
+
+stages `build/msvc-release/dist/`:
+
+```
+dist/
+  GenZCert.exe
+  GenZCertConfigEditor.exe
+  Config/Certification.json
+```
+
+That is the whole runnable tree. The step copies the sample document from
+`config/Certification.json`, not the build tree's copy, so an operator's edited
+file with DPAPI blobs and its `.bak-*` siblings never travel with a build. The
+folder is deleted and recreated on every run, so nothing from an older build
+survives.
 
 Portable core only (no Winsock/ODBC):
 

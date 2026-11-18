@@ -34,6 +34,18 @@ endif()
 
 include(cmake/warnings.cmake)
 
+# Keep the runnable folder clean. Under the Visual Studio generator every static
+# library and every symbol file otherwise lands beside the executables, so the
+# folder holding GenZCert.exe held four .lib and nine .pdb files as well. They are
+# build intermediates: nothing at run time reads them, and the linker finds them
+# through the target graph. They go to obj/<config> instead, which leaves the
+# executable folder to the two binaries and the runtime Config/ tree (D-38).
+if(MSVC)
+  set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/obj/$<CONFIG>)
+  set(CMAKE_PDB_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/obj/$<CONFIG>)
+  set(CMAKE_COMPILE_PDB_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/obj/$<CONFIG>)
+endif()
+
 # Portable core: packet/security/model/config/logging code plus the crypt, JSON and
 # HTTP helpers. Nothing here may include Winsock or ODBC headers.
 add_library(replace_common STATIC
@@ -146,6 +158,21 @@ if(WIN32)
       replace_db replace_common d2d1 dwrite dwmapi
     )
     target_compile_definitions(GenZCertConfigEditor PRIVATE UNICODE _UNICODE)
+
+    # `dist/` is the folder to copy to a machine: both binaries and the sample
+    # Config/Certification.json, nothing else (D-38). It is a separate target
+    # rather than part of the default build, so `cmake --build` stays a build, and
+    # it can be refreshed on its own:
+    #   cmake --build --preset msvc-release --target dist
+    add_custom_target(dist
+      COMMAND ${CMAKE_COMMAND}
+        -DBIN_DIR=$<TARGET_FILE_DIR:GenZCert>
+        -DCONFIG_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/config/Certification.json
+        -DDIST=${CMAKE_BINARY_DIR}/dist
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage_dist.cmake
+      DEPENDS GenZCert GenZCertConfigEditor
+      COMMENT "Staging dist/ (apps and Config only)"
+      VERBATIM)
   endif()
 endif()
 
