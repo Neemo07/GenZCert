@@ -272,8 +272,9 @@ build\msvc-debug\Debug\GenZCertConfigEditor.exe
   select, Shift+arrow / Shift+Home / Shift+End to extend, Ctrl+A, Ctrl+C, Ctrl+V.
 - The `Database` page's connection inputs are the same kind of control: click to
   place the caret, drag or Shift+arrow to select, Ctrl+A, Ctrl+C, Ctrl+V, and
-  Backspace/Delete. The password field copies and pastes as text even though it
-  paints dots.
+  Backspace/Delete. A double click selects the whole value, and dragging out of it
+  extends the selection. The password field copies and pastes as text even though
+  it paints dots.
 - `Database` → `Connect` opens the certification database with the values currently
   in the form, so a corrected connection string can be tried before saving. The
   button turns into `Disconnect`. The header reports the module, body and cord

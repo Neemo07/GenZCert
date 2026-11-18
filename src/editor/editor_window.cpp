@@ -2932,6 +2932,42 @@ void toggle_theme(App& app) {
   return false;
 }
 
+/// One press of the primary button. `WM_LBUTTONDOWN` and the second press of a
+/// double click outside a connection input both run through this, so asking the
+/// window class for `CS_DBLCLKS` cannot change any control's press behaviour.
+void handle_press(App& app, HWND window, D2D1_POINT_2F cursor) {
+  if (GetFocus() != window) {
+    SetFocus(window);
+  }
+  const D2D1_SIZE_F size = client_size(app);
+  if (!chrome_click(app, cursor, size)) {
+    Field field = Field::count;
+    if (app.page == Page::configuration && field_at(app, size, cursor, field)) {
+      const bool same_field = app.focused == field;
+      if (!same_field) {
+        focus_field(app, field);
+      }
+      // The press sets the caret; a drag from here extends it. Pressing in the
+      // field that already has focus behaves the same way, which matches a
+      // native edit control closely enough for a configuration form.
+      for (std::size_t row = 0; row < kFormRows.size(); ++row) {
+        const RowBoxes boxes = row_boxes(app, size, row);
+        if (kFormRows[row].left == field && inside(cursor, boxes.left)) {
+          place_caret(app, caret_for_click(app, field, boxes.left, cursor.x));
+        } else if (kFormRows[row].right == field && inside(cursor, boxes.right)) {
+          place_caret(app, caret_for_click(app, field, boxes.right, cursor.x));
+        }
+      }
+      // A press starts a potential drag selection.
+      app.selecting = true;
+      SetCapture(window);
+    } else if (app.page == Page::configuration) {
+      app.focused = Field::count;
+    }
+  }
+  InvalidateRect(window, nullptr, FALSE);
+}
+
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
   App* app = app_of(window);
 
@@ -3543,40 +3579,43 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       break;
     case WM_LBUTTONDOWN:
       if (app != nullptr) {
-        if (GetFocus() != window) {
-          SetFocus(window);
-        }
-        const D2D1_POINT_2F cursor = mouse_point(*app, lparam);
-        const D2D1_SIZE_F size = client_size(*app);
-        if (!chrome_click(*app, cursor, size)) {
-          Field field = Field::count;
-          if (app->page == Page::configuration &&
-              field_at(*app, size, cursor, field)) {
-            const bool same_field = app->focused == field;
-            if (!same_field) {
-              focus_field(*app, field);
-            }
-            // The press sets the caret; a drag from here extends it. Pressing in the
-            // field that already has focus behaves the same way, which matches a
-            // native edit control closely enough for a configuration form.
-            for (std::size_t row = 0; row < kFormRows.size(); ++row) {
-              const RowBoxes boxes = row_boxes(*app, size, row);
-              if (kFormRows[row].left == field && inside(cursor, boxes.left)) {
-                place_caret(*app, caret_for_click(*app, field, boxes.left, cursor.x));
-              } else if (kFormRows[row].right == field && inside(cursor, boxes.right)) {
-                place_caret(*app, caret_for_click(*app, field, boxes.right, cursor.x));
-              }
-            }
-            // A press starts a potential drag selection.
-            app->selecting = true;
-            SetCapture(window);
-          } else if (app->page == Page::configuration) {
-            app->focused = Field::count;
-          }
-        }
-        InvalidateRect(window, nullptr, FALSE);
+        handle_press(*app, window, mouse_point(*app, lparam));
       }
       return 0;
+    case WM_LBUTTONDBLCLK: {
+      // `CS_DBLCLKS` means the second press of a double click arrives here
+      // *instead of* as another `WM_LBUTTONDOWN`. Every control keeps the press
+      // behaviour it had by running the same helper, except a connection input,
+      // where the second press selects the whole value.
+      if (app == nullptr) {
+        break;
+      }
+      const D2D1_SIZE_F size = client_size(*app);
+      const D2D1_POINT_2F cursor = mouse_point(*app, lparam);
+      const int db_index = app->page == Page::database ? db_field_at(size, cursor) : -1;
+      if (db_index < 0) {
+        handle_press(*app, window, cursor);
+        return 0;
+      }
+      if (GetFocus() != window) {
+        SetFocus(window);
+      }
+      // A cell draft may be open when the second press lands, so it is committed
+      // here rather than abandoned: taking the focus away from the grid must not
+      // lose the edit the operator had not yet confirmed.
+      if (app->grid_row >= 0) {
+        commit_cell_edit(*app);
+      }
+      app->db_field = db_index;
+      // Anchoring at zero and then selecting, so a drag from the second press
+      // extends from the start of the value instead of from a collapsed caret.
+      place_db_caret(*app, 0);
+      select_all_db(*app);
+      app->selecting = true;
+      SetCapture(window);
+      InvalidateRect(window, nullptr, FALSE);
+      return 0;
+    }
     case WM_LBUTTONUP:
       if (app != nullptr) {
         const bool was_dragging = app->selecting || app->table_drag || app->grid_drag;
@@ -3643,7 +3682,10 @@ int replace::editor::run_editor(HINSTANCE instance, int show_command, EditorOpti
 
   WNDCLASSEXW window_class{};
   window_class.cbSize = sizeof(WNDCLASSEXW);
-  window_class.style = CS_HREDRAW | CS_VREDRAW;
+  // `CS_DBLCLKS` is what turns a second press inside the double-click time into
+  // `WM_LBUTTONDBLCLK`. Without it the second press arrives as another
+  // `WM_LBUTTONDOWN`, which collapses the selection the first press began.
+  window_class.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
   window_class.lpfnWndProc = window_proc;
   window_class.hInstance = instance;
   window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
