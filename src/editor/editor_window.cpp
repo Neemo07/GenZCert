@@ -175,6 +175,8 @@ struct App final {
   /// Caret phase, toggled by `kCaretTimer`.
   bool caret_on = true;
   float scroll = 0.0F;
+  /// Horizontal scroll of the columns, moved by the grid's bottom bar, so a table
+  /// wider than the card can still be read column by column.
   float grid_scroll = 0.0F;
   /// Vertical scroll of the row area. Without it, a table taller than the card
   /// would have rows that exist but cannot be reached or edited.
@@ -186,6 +188,7 @@ struct App final {
   /// on leaving the page, and when the mouse capture is lost.
   bool table_drag = false;
   bool grid_drag = false;
+  bool grid_hdrag = false;
 
 /// Database page: the instance and database are required before any table can
 /// be opened, so an accidental click cannot query the wrong server.
@@ -730,27 +733,67 @@ constexpr float kScrollbarMinThumb = 24.0F;
                      view.bottom);
 }
 
-/// Track of the grid's scroll bar, below the header band and inside the card.
-[[nodiscard]] D2D1_RECT_F grid_scrollbar_rect(D2D1_SIZE_F size) {
+/// Total width of every column, which is what the horizontal bar scrolls over.
+[[nodiscard]] float grid_content_width(const App& app) {
+  float total = 0.0F;
+  for (const float width : grid_column_widths(app)) {
+    total += width;
+  }
+  return total;
+}
+
+/// How far the grid's columns can scroll: their total width minus the width the
+/// card shows. Zero when the columns fit, which is when the bar is not drawn.
+[[nodiscard]] float grid_hscroll_limit(const App& app, D2D1_SIZE_F size) {
   const D2D1_RECT_F area = grid_area(size);
-  return D2D1::RectF(area.right - kScrollbarWidth - 4.0F, area.top + kGridHeaderHeight,
-                     area.right - 4.0F, std::max(area.top + kGridHeaderHeight + 1.0F,
-                                                 area.bottom - 4.0F));
+  const float visible =
+      std::max(0.0F, area.right - area.left - 16.0F - kScrollbarWidth - 6.0F);
+  return std::max(0.0F, grid_content_width(app) - visible);
+}
+
+/// Height the horizontal bar takes from the row band, zero when it is not drawn.
+[[nodiscard]] float grid_bar_height(const App& app, D2D1_SIZE_F size) {
+  return grid_hscroll_limit(app, size) > 0.0F ? kScrollbarWidth + 4.0F : 0.0F;
+}
+
+/// The band the rows paint in: below the header, above the horizontal bar.
+[[nodiscard]] D2D1_RECT_F grid_rows_rect(const App& app, D2D1_SIZE_F size) {
+  const D2D1_RECT_F area = grid_area(size);
+  return D2D1::RectF(area.left, area.top + kGridHeaderHeight, area.right,
+                     area.bottom - grid_bar_height(app, size));
 }
 
 /// How far the grid can scroll: its rows minus the rows that fit below the header.
 /// Zero when the table fits, which is when the scroll bar is not drawn.
 [[nodiscard]] float grid_vscroll_limit(const App& app, D2D1_SIZE_F size) {
-  const D2D1_RECT_F area = grid_area(size);
-  const float visible = std::max(0.0F, area.bottom - area.top - kGridHeaderHeight);
+  const D2D1_RECT_F rows = grid_rows_rect(app, size);
+  const float visible = std::max(0.0F, rows.bottom - rows.top);
   const float total = static_cast<float>(app.table.rows.size()) * kGridRowHeight;
   return std::max(0.0F, total - visible);
 }
 
-/// Thumb height for a track: proportional to the visible fraction, never shorter
-/// than `kScrollbarMinThumb`, and never longer than the track.
-[[nodiscard]] float scrollbar_thumb_height(const D2D1_RECT_F& track, float limit) {
-  const float length = std::max(0.0F, track.bottom - track.top);
+/// Track of the grid's scroll bar, below the header band and inside the card,
+/// stopping above the horizontal bar when one is drawn.
+[[nodiscard]] D2D1_RECT_F grid_scrollbar_rect(const App& app, D2D1_SIZE_F size) {
+  const D2D1_RECT_F area = grid_area(size);
+  return D2D1::RectF(area.right - kScrollbarWidth - 4.0F, area.top + kGridHeaderHeight,
+                     area.right - 4.0F,
+                     std::max(area.top + kGridHeaderHeight + 1.0F,
+                              area.bottom - grid_bar_height(app, size) - 4.0F));
+}
+
+/// Track of the grid's horizontal scroll bar, along the bottom of the card and
+/// left of the vertical bar's lane.
+[[nodiscard]] D2D1_RECT_F grid_hscrollbar_rect(D2D1_SIZE_F size) {
+  const D2D1_RECT_F area = grid_area(size);
+  const float bottom = area.bottom - 4.0F;
+  return D2D1::RectF(area.left + 4.0F, bottom - kScrollbarWidth,
+                     std::max(area.left + 5.0F, area.right - kScrollbarWidth - 10.0F), bottom);
+}
+
+/// Thumb length for a track `length` long: proportional to the visible fraction,
+/// never shorter than `kScrollbarMinThumb`, and never longer than the track.
+[[nodiscard]] float scrollbar_thumb_length(float length, float limit) {
   if (limit <= 0.0F) {
     return length;
   }
@@ -758,33 +801,59 @@ constexpr float kScrollbarMinThumb = 24.0F;
                     length);
 }
 
-/// Thumb rectangle for `offset` within `0..limit`.
+/// Distance the thumb has travelled along a track of `length` for `offset`.
+[[nodiscard]] float scrollbar_thumb_travel(float length, float offset, float limit) {
+  const float thumb = scrollbar_thumb_length(length, limit);
+  const float travel = std::max(0.0F, length - thumb);
+  return limit <= 0.0F ? 0.0F : travel * std::clamp(offset, 0.0F, limit) / limit;
+}
+
+/// Thumb rectangle of a vertical track for `offset` within `0..limit`.
 [[nodiscard]] D2D1_RECT_F scrollbar_thumb_rect(const D2D1_RECT_F& track, float offset,
                                                float limit) {
   const float length = std::max(0.0F, track.bottom - track.top);
-  const float height = scrollbar_thumb_height(track, limit);
-  const float travel = std::max(0.0F, length - height);
-  const float position =
-      limit <= 0.0F ? 0.0F : travel * std::clamp(offset, 0.0F, limit) / limit;
-  return D2D1::RectF(track.left, track.top + position, track.right,
-                     track.top + position + height);
+  const float top = track.top + scrollbar_thumb_travel(length, offset, limit);
+  return D2D1::RectF(track.left, top, track.right,
+                     top + scrollbar_thumb_length(length, limit));
 }
 
-/// Scroll offset that puts the thumb under `pointer_y`. A press centres the thumb
-/// on the pointer, which makes the track behave like a native one.
-[[nodiscard]] float scrollbar_offset_for_pointer(const D2D1_RECT_F& track, float pointer_y,
-                                                 float limit) {
+/// Thumb rectangle of a horizontal track for `offset` within `0..limit`.
+[[nodiscard]] D2D1_RECT_F scrollbar_hthumb_rect(const D2D1_RECT_F& track, float offset,
+                                                float limit) {
+  const float length = std::max(0.0F, track.right - track.left);
+  const float left = track.left + scrollbar_thumb_travel(length, offset, limit);
+  return D2D1::RectF(left, track.top, left + scrollbar_thumb_length(length, limit),
+                     track.bottom);
+}
+
+/// Scroll offset that puts the thumb under `pointer` on a track `length` long
+/// starting at `start`. A press centres the thumb on the pointer, which makes the
+/// track behave like a native one.
+[[nodiscard]] float scrollbar_offset_at(float start, float length, float pointer, float limit) {
   if (limit <= 0.0F) {
     return 0.0F;
   }
-  const float length = std::max(0.0F, track.bottom - track.top);
-  const float height = scrollbar_thumb_height(track, limit);
-  const float travel = std::max(0.0F, length - height);
+  const float thumb = scrollbar_thumb_length(length, limit);
+  const float travel = std::max(0.0F, length - thumb);
   if (travel <= 0.0F) {
     return 0.0F;
   }
-  const float position = std::clamp(pointer_y - track.top - height / 2.0F, 0.0F, travel);
+  const float position = std::clamp(pointer - start - thumb / 2.0F, 0.0F, travel);
   return limit * position / travel;
+}
+
+/// Vertical scroll offset for a press at `pointer_y`.
+[[nodiscard]] float scrollbar_offset_for_pointer(const D2D1_RECT_F& track, float pointer_y,
+                                                 float limit) {
+  return scrollbar_offset_at(track.top, std::max(0.0F, track.bottom - track.top), pointer_y,
+                             limit);
+}
+
+/// Horizontal scroll offset for a press at `pointer_x`.
+[[nodiscard]] float scrollbar_offset_for_pointer_x(const D2D1_RECT_F& track, float pointer_x,
+                                                   float limit) {
+  return scrollbar_offset_at(track.left, std::max(0.0F, track.right - track.left), pointer_x,
+                             limit);
 }
 
 // ---------------------------------------------------------------------------
@@ -1464,11 +1533,7 @@ void add_pending_row(App& app) {
   app.pending_row = static_cast<int>(app.table.rows.size()) - 1;
   cancel_cell_edit(app);
   // Scroll the new row into view: it is appended at the bottom of the table.
-  const D2D1_RECT_F area = grid_area(client_size(app));
-  const float rows =
-      static_cast<float>(app.table.rows.size()) * kGridRowHeight;
-  const float visible = std::max(0.0F, area.bottom - area.top - kGridHeaderHeight);
-  app.grid_vscroll = std::max(0.0F, rows - visible);
+  app.grid_vscroll = grid_vscroll_limit(app, client_size(app));
   set_status(app, false,
              "New row: fill in the cells you want, then press Insert row. Empty cells are "
              "left out of the INSERT, so identity and default values apply.");
@@ -1744,10 +1809,11 @@ void draw_button(App& app, ID2D1RenderTarget& target, const D2D1_RECT_F& box,
   draw_text(target, text, app.fmt_button.Get(), box, app.solid.Get());
 }
 
-/// A drawn scroll bar: a faint track and a solid thumb. Nothing is drawn when the
-/// content fits, so a short table does not show a full-length bar that cannot move.
+/// A drawn scroll bar: a faint track and a solid thumb. `horizontal` picks the
+/// axis. Nothing is drawn when the content fits, so a short table does not show a
+/// full-length bar that cannot move.
 void draw_scrollbar(App& app, ID2D1RenderTarget& target, const D2D1_RECT_F& track,
-                    float offset, float limit) {
+                    float offset, float limit, bool horizontal) {
   if (limit <= 0.0F) {
     return;
   }
@@ -1755,9 +1821,9 @@ void draw_scrollbar(App& app, ID2D1RenderTarget& target, const D2D1_RECT_F& trac
   app.solid->SetColor(rgb(palette(app).border));
   target.FillRoundedRectangle(D2D1::RoundedRect(track, radius, radius), app.solid.Get());
   app.solid->SetColor(rgb(palette(app).muted));
-  target.FillRoundedRectangle(
-      D2D1::RoundedRect(scrollbar_thumb_rect(track, offset, limit), radius, radius),
-      app.solid.Get());
+  const D2D1_RECT_F thumb = horizontal ? scrollbar_hthumb_rect(track, offset, limit)
+                                       : scrollbar_thumb_rect(track, offset, limit);
+  target.FillRoundedRectangle(D2D1::RoundedRect(thumb, radius, radius), app.solid.Get());
 }
 
 void draw_header(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
@@ -2240,7 +2306,7 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   // The list's own scroll bar sits in the band reserved to the right of the rows.
   // Drawn after the clip so the thumb is never clipped away with them.
   draw_scrollbar(app, target, table_scrollbar_rect(size), app.table_vscroll,
-                 table_scroll_limit(size, tables.size()));
+                 table_scroll_limit(size, tables.size()), false);
 
   const D2D1_RECT_F area = grid_area(size);
   app.solid->SetColor(rgb(palette(app).card));
@@ -2288,16 +2354,15 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   // header is clipped separately: a row only half scrolled out still paints its
   // whole rectangle, and the outer clip stops at the card's top edge, so without
   // this it covered the header and the rows under it.
-  target.PushAxisAlignedClip(
-      D2D1::RectF(area.left, area.top + kGridHeaderHeight, area.right, area.bottom),
-      D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-  float y = area.top + kGridHeaderHeight - app.grid_vscroll;
+  const D2D1_RECT_F rows = grid_rows_rect(app, size);
+  target.PushAxisAlignedClip(rows, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  float y = rows.top - app.grid_vscroll;
   for (std::size_t index = 0; index < app.table.rows.size(); ++index) {
-    if (y + kGridRowHeight < area.top + kGridHeaderHeight) {
+    if (y + kGridRowHeight < rows.top) {
       y += kGridRowHeight;
       continue;
     }
-    if (y > area.bottom) {
+    if (y > rows.bottom) {
       break;
     }
     const bool editing_row = app.grid_row == static_cast<int>(index);
@@ -2377,10 +2442,12 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   target.PopAxisAlignedClip();
   target.PopAxisAlignedClip();
 
-  // The grid's scroll bar replaces the old "scroll for more" hint: the thumb shows
+  // The grid's scroll bars replace the old "scroll for more" hint: the thumbs show
   // both that there is more and how much of the table is on screen.
-  draw_scrollbar(app, target, grid_scrollbar_rect(size), app.grid_vscroll,
-                 grid_vscroll_limit(app, size));
+  draw_scrollbar(app, target, grid_scrollbar_rect(app, size), app.grid_vscroll,
+                 grid_vscroll_limit(app, size), false);
+  draw_scrollbar(app, target, grid_hscrollbar_rect(size), app.grid_scroll,
+                 grid_hscroll_limit(app, size), true);
 }
 
 void draw_status(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
@@ -2908,11 +2975,20 @@ void toggle_theme(App& app) {
       InvalidateRect(app.window, nullptr, FALSE);
       return true;
     }
-    if (inside(cursor, grid_scrollbar_rect(size))) {
-      const D2D1_RECT_F track = grid_scrollbar_rect(size);
+    if (inside(cursor, grid_scrollbar_rect(app, size))) {
+      const D2D1_RECT_F track = grid_scrollbar_rect(app, size);
       app.grid_drag = true;
       app.grid_vscroll =
           scrollbar_offset_for_pointer(track, cursor.y, grid_vscroll_limit(app, size));
+      SetCapture(app.window);
+      InvalidateRect(app.window, nullptr, FALSE);
+      return true;
+    }
+    if (grid_hscroll_limit(app, size) > 0.0F && inside(cursor, grid_hscrollbar_rect(size))) {
+      const D2D1_RECT_F track = grid_hscrollbar_rect(size);
+      app.grid_hdrag = true;
+      app.grid_scroll =
+          scrollbar_offset_for_pointer_x(track, cursor.x, grid_hscroll_limit(app, size));
       SetCapture(app.window);
       InvalidateRect(app.window, nullptr, FALSE);
       return true;
@@ -3044,6 +3120,13 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       if (app != nullptr && app->target) {
         app->target->Resize(D2D1::SizeU(std::max<UINT32>(1, LOWORD(lparam)),
                                         std::max<UINT32>(1, HIWORD(lparam))));
+      }
+      // A narrower window hides more columns, so the clamp keeps the grid from
+      // scrolled past the new limit and leaving an empty strip on the right.
+      if (app != nullptr) {
+        const D2D1_SIZE_F size = client_size(*app);
+        app->grid_scroll = std::min(app->grid_scroll, grid_hscroll_limit(*app, size));
+        app->grid_vscroll = std::min(app->grid_vscroll, grid_vscroll_limit(*app, size));
       }
       InvalidateRect(window, nullptr, FALSE);
       return 0;
@@ -3441,13 +3524,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
               // The arrows move the grid vertically, clamped like the wheel
               // path, so repeated presses cannot scroll past the last row.
               const D2D1_SIZE_F size = client_size(*app);
-              const float total =
-                  static_cast<float>(app->table.rows.size()) * kGridRowHeight;
-              const float view =
-                  grid_area(size).bottom - grid_area(size).top - kGridHeaderHeight;
-              app->grid_vscroll =
-                  std::clamp(app->grid_vscroll + static_cast<float>(delta) * kGridRowHeight * 3.0F,
-                             0.0F, std::max(0.0F, total - view));
+              app->grid_vscroll = std::clamp(
+                  app->grid_vscroll + static_cast<float>(delta) * kGridRowHeight * 3.0F, 0.0F,
+                  grid_vscroll_limit(*app, size));
               InvalidateRect(window, nullptr, FALSE);
               return 0;
             }
@@ -3471,23 +3550,39 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         } else {
           const D2D1_SIZE_F size = client_size(*app);
           const float step = static_cast<float>(delta) / 120.0F * 48.0F;
+          const bool shift = (GET_KEYSTATE_WPARAM(wparam) & MK_SHIFT) != 0;
           // The pointer picks which of the two scrollable bands moves: the table
-          // list on the left, or the grid on the right.
+          // list on the left, or the grid on the right. Shift turns the wheel into
+          // the grid's horizontal scroll, the same axis the bottom bar moves.
           if (inside(app->last_cursor, table_list_rect(size))) {
             app->table_vscroll =
                 std::clamp(app->table_vscroll - step, 0.0F,
                            table_scroll_limit(size,
                                               replace::editor::certification_tables().size()));
+          } else if (shift) {
+            app->grid_scroll =
+                std::clamp(app->grid_scroll - step, 0.0F, grid_hscroll_limit(*app, size));
           } else {
-            const float total = static_cast<float>(app->table.rows.size()) * kGridRowHeight;
-            const float view = grid_area(size).bottom - grid_area(size).top - kGridHeaderHeight;
             app->grid_vscroll =
-                std::clamp(app->grid_vscroll - step, 0.0F, std::max(0.0F, total - view));
+                std::clamp(app->grid_vscroll - step, 0.0F, grid_vscroll_limit(*app, size));
           }
         }
         InvalidateRect(window, nullptr, FALSE);
       }
       return 0;
+    case WM_MOUSEHWHEEL:
+      // A tilt wheel or a touchpad's horizontal gesture moves the grid's columns,
+      // the same way the bottom bar does. Positive delta tilts right.
+      if (app != nullptr && app->page == Page::database) {
+        const int delta = GET_WHEEL_DELTA_WPARAM(wparam);
+        const D2D1_SIZE_F size = client_size(*app);
+        app->grid_scroll =
+            std::clamp(app->grid_scroll + static_cast<float>(delta) / 120.0F * 48.0F, 0.0F,
+                       grid_hscroll_limit(*app, size));
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+      }
+      break;
     case WM_MOUSEMOVE:
       if (app != nullptr) {
         const D2D1_POINT_2F cursor = mouse_point(*app, lparam);
@@ -3496,7 +3591,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
 
         // A scroll-bar drag owns the pointer until release: the thumb follows it
         // even past the track, which is how a native bar behaves.
-        if (app->page == Page::database && (app->table_drag || app->grid_drag)) {
+        if (app->page == Page::database && (app->table_drag || app->grid_drag || app->grid_hdrag)) {
           if (app->table_drag) {
             app->table_vscroll = scrollbar_offset_for_pointer(
                 table_scrollbar_rect(size), cursor.y,
@@ -3504,7 +3599,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           }
           if (app->grid_drag) {
             app->grid_vscroll = scrollbar_offset_for_pointer(
-                grid_scrollbar_rect(size), cursor.y, grid_vscroll_limit(*app, size));
+                grid_scrollbar_rect(*app, size), cursor.y, grid_vscroll_limit(*app, size));
+          }
+          if (app->grid_hdrag) {
+            app->grid_scroll = scrollbar_offset_for_pointer_x(
+                grid_hscrollbar_rect(size), cursor.x, grid_hscroll_limit(*app, size));
           }
           InvalidateRect(window, nullptr, FALSE);
           return 0;
@@ -3706,10 +3805,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     }
     case WM_LBUTTONUP:
       if (app != nullptr) {
-        const bool was_dragging = app->selecting || app->table_drag || app->grid_drag;
+        const bool was_dragging =
+            app->selecting || app->table_drag || app->grid_drag || app->grid_hdrag;
         app->selecting = false;
         app->table_drag = false;
         app->grid_drag = false;
+        app->grid_hdrag = false;
         if (was_dragging && GetCapture() == window) {
           ReleaseCapture();
         }
@@ -3725,6 +3826,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         app->selecting = false;
         app->table_drag = false;
         app->grid_drag = false;
+        app->grid_hdrag = false;
       }
       return 0;
     default:

@@ -310,7 +310,10 @@ build\msvc-debug\Debug\GenZCertConfigEditor.exe
   action with the error the server returned (PRD D-27, D-40).
 - The table list and the grid both have a drawn scroll bar: the wheel goes to
   whichever band the pointer is over, a click on the track jumps, and the thumb can
-  be dragged. Both bars hide when the content fits (PRD D-29).
+  be dragged. Both bars hide when the content fits (PRD D-29). The grid also has a
+  horizontal bar along its bottom: drag it, click its track, tilt the wheel, or hold
+  Shift and turn the wheel to reach columns wider than the card, and the row band
+  stops above it so no row hides under the bar (PRD D-43).
 - `Shard maintenance` is a sub-section under the browser, behind its own divider, and
   the Shard ID box shared by both shard actions starts at `64` (PRD D-29).
 - MSVC only, like the server; the MinGW preset builds the portable core and the
