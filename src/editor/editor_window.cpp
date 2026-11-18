@@ -282,6 +282,10 @@ struct App final {
 /// declared here so `draw_field` can paint the selection.
 [[nodiscard]] Selection selection_of(const App& app);
 
+/// The same range for a connection input on the database page, declared here
+/// because `draw_db_field` paints it before the input helpers are defined.
+[[nodiscard]] Selection db_selection_of(const App& app);
+
 /// The theme in force. One window, one UI thread, so the choice needs no lock.
 [[nodiscard]] const Palette& palette(const App& app) {
   return app.dark_theme ? kDarkPalette : kLightPalette;
@@ -2064,6 +2068,19 @@ void draw_db_field(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size, int in
     text.assign(text.size(), L'\u2022');
   }
 
+  // Selected run, painted behind the text. Masked characters keep their width, so
+  // the highlight lines up with the dots the password field draws.
+  const Selection selection = focused ? db_selection_of(app) : Selection{};
+  if (!selection.empty()) {
+    const float begin = prefix_width(app, text, selection.begin, text_box.left);
+    const float end = prefix_width(app, text, selection.end, text_box.left);
+    const float right = std::min(std::max(end, begin + 1.0F), box.right - 2.0F);
+    app.solid->SetColor(rgb(palette(app).accent, 0.28F));
+    target.FillRectangle(D2D1::RectF(std::min(begin, box.right - 2.0F), box.top + 5.0F,
+                                     right, box.bottom - 5.0F),
+                         app.solid.Get());
+  }
+
   if (text.empty()) {
     app.solid->SetColor(rgb(palette(app).faint));
     draw_text(target, db_field_label(index), app.fmt_field.Get(), text_box, app.solid.Get());
@@ -2073,8 +2090,6 @@ void draw_db_field(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size, int in
   }
 
   if (focused && app.caret_on) {
-    // The caret sits at the end while the field is focused: click-to-position is
-    // not offered on the connection block, which keeps its editing simple.
     const std::size_t position = std::min(app.db_caret, text.size());
     const float caret_x =
         std::min(prefix_width(app, text, position, text_box.left), text_box.right - 1.0F);
@@ -2354,6 +2369,68 @@ void clamp_caret(App& app) {
   return Selection{low, high};
 }
 
+/// The same range for a connection input on the database page. Those inputs keep
+/// their own caret and anchor, so they cannot borrow `selection_of`.
+[[nodiscard]] Selection db_selection_of(const App& app) {
+  const std::size_t low = std::min(app.db_caret, app.db_anchor);
+  const std::size_t high = std::max(app.db_caret, app.db_anchor);
+  return Selection{low, high};
+}
+
+/// Clamps both connection-input ends to the field's current length.
+void clamp_db_caret(App& app) {
+  if (app.db_field < 0) {
+    return;
+  }
+  const std::size_t length = widen_utf8(db_field_text(app, app.db_field)).size();
+  app.db_caret = std::min(app.db_caret, length);
+  app.db_anchor = std::min(app.db_anchor, length);
+}
+
+/// Puts the connection input's caret at `position` and collapses the selection.
+void place_db_caret(App& app, std::size_t position) {
+  app.db_caret = position;
+  app.db_anchor = position;
+  clamp_db_caret(app);
+}
+
+void select_all_db(App& app) {
+  if (app.db_field < 0) {
+    return;
+  }
+  app.db_anchor = 0;
+  app.db_caret = widen_utf8(db_field_text(app, app.db_field)).size();
+}
+
+/// Replaces the connection input's selection with `insert`, so typing and pasting
+/// overwrite what is selected instead of appending.
+void replace_db_selection(App& app, const std::wstring& insert) {
+  if (app.db_field < 0) {
+    return;
+  }
+  std::wstring text = widen_utf8(db_field_text(app, app.db_field));
+  const Selection selection = db_selection_of(app);
+  const std::size_t begin = std::min(selection.begin, text.size());
+  const std::size_t end = std::min(selection.end, text.size());
+  text.replace(begin, end - begin, insert);
+  set_db_field_text(app, app.db_field, narrow_utf8(text));
+  place_db_caret(app, std::min(begin + insert.size(), text.size()));
+}
+
+/// The connection input's selected text, for Ctrl+C.
+[[nodiscard]] std::wstring db_selected_text(const App& app) {
+  if (app.db_field < 0) {
+    return {};
+  }
+  const std::wstring text = widen_utf8(db_field_text(app, app.db_field));
+  const Selection selection = db_selection_of(app);
+  if (selection.empty() || selection.begin >= text.size()) {
+    return {};
+  }
+  const std::size_t end = std::min(selection.end, text.size());
+  return text.substr(selection.begin, end - selection.begin);
+}
+
 /// Puts the caret at `position` and collapses the selection there.
 void place_caret(App& app, std::size_t position) {
   app.caret = position;
@@ -2554,10 +2631,11 @@ void move_focus(App& app, bool backwards) {
   return false;
 }
 
-/// Caret position for a click, approximated by the measured prefix width.
-[[nodiscard]] std::size_t caret_for_click(App& app, Field field, const D2D1_RECT_F& box,
-                                           float x) {
-  const std::wstring text = widen_utf8(app.form.text(field));
+/// Caret position for a click at `x`, approximated by the measured prefix width.
+/// Shared by the form fields and the database page's connection inputs, which hold
+/// their text in different places.
+[[nodiscard]] std::size_t caret_for_text(App& app, const std::wstring& text,
+                                         const D2D1_RECT_F& box, float x) {
   if (text.empty() || app.dwrite == nullptr) {
     return 0;
   }
@@ -2575,6 +2653,12 @@ void move_focus(App& app, bool backwards) {
     }
   }
   return text.size();
+}
+
+/// Caret position for a click in a form field.
+[[nodiscard]] std::size_t caret_for_click(App& app, Field field, const D2D1_RECT_F& box,
+                                           float x) {
+  return caret_for_text(app, widen_utf8(app.form.text(field)), box, x);
 }
 
 // ---------------------------------------------------------------------------
@@ -2660,12 +2744,16 @@ void toggle_theme(App& app) {
         return true;
       }
     }
-    // The connection inputs own the top of the page.
+    // The connection inputs own the top of the page. A press places the caret
+    // where it landed and arms a drag, so the text can be selected with the mouse
+    // the same way a form field on the other page can.
     const int db_index = db_field_at(size, cursor);
     if (db_index >= 0) {
       app.db_field = db_index;
-      app.db_caret = widen_utf8(db_field_text(app, db_index)).size();
-      app.db_anchor = app.db_caret;
+      place_db_caret(app, caret_for_text(app, widen_utf8(db_field_text(app, db_index)),
+                                         db_field_rect(size, db_index), cursor.x));
+      app.selecting = true;
+      SetCapture(app.window);
       return true;
     }
     if (!app.connected) {
@@ -2860,23 +2948,23 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         if (app->page == Page::database && app->db_field >= 0) {
           // The connection block is a small set of single-line inputs: typing
           // inserts at the caret, and backspace deletes the character before it.
-          std::wstring wide = widen_utf8(db_field_text(*app, app->db_field));
-          const std::size_t caret = std::min(app->db_caret, wide.size());
+          // A selection is replaced, which is what makes Ctrl+A then paste behave
+          // like a native edit control.
           if (wparam == L'\b') {
-            if (caret > 0) {
-              wide.erase(caret - 1, 1);
+            const Selection selection = db_selection_of(*app);
+            if (!selection.empty()) {
+              replace_db_selection(*app, {});
+            } else if (app->db_caret > 0) {
+              std::wstring wide = widen_utf8(db_field_text(*app, app->db_field));
+              wide.erase(app->db_caret - 1, 1);
+              set_db_field_text(*app, app->db_field, narrow_utf8(wide));
+              place_db_caret(*app, app->db_caret - 1);
             }
-            set_db_field_text(*app, app->db_field, narrow_utf8(wide));
-            app->db_caret = caret > 0 ? caret - 1 : 0;
-            app->db_anchor = app->db_caret;
             InvalidateRect(window, nullptr, FALSE);
             return 0;
           }
           if (wparam >= 0x20 && wparam != 0x7F) {
-            wide.insert(caret, 1, static_cast<wchar_t>(wparam));
-            set_db_field_text(*app, app->db_field, narrow_utf8(wide));
-            app->db_caret = caret + 1;
-            app->db_anchor = app->db_caret;
+            replace_db_selection(*app, std::wstring(1, static_cast<wchar_t>(wparam)));
             InvalidateRect(window, nullptr, FALSE);
             return 0;
           }
@@ -2901,6 +2989,35 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         }
         const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        // Clipboard shortcuts are handled here rather than in WM_CHAR: Windows sends
+        // 0x01/0x03/0x16 for Ctrl+A/C/V, so a `wparam == 'A'` test in WM_CHAR never
+        // matched and none of the three ever ran.
+        if (control && (wparam == 'A' || wparam == 'C' || wparam == 'V')) {
+          if (app->page == Page::database && app->db_field >= 0) {
+            if (wparam == 'A') {
+              select_all_db(*app);
+            } else if (wparam == 'C') {
+              static_cast<void>(copy_to_clipboard(window, db_selected_text(*app)));
+            } else if (const std::wstring clipboard = paste_from_clipboard(window);
+                       !clipboard.empty()) {
+              replace_db_selection(*app, clipboard);
+            }
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          }
+          if (app->page == Page::configuration && app->focused != Field::count) {
+            if (wparam == 'A') {
+              select_all(*app);
+            } else if (wparam == 'C') {
+              static_cast<void>(copy_to_clipboard(window, selected_text(*app)));
+            } else if (const std::wstring clipboard = paste_from_clipboard(window);
+                       !clipboard.empty()) {
+              replace_selection(*app, clipboard);
+            }
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          }
+        }
         if (app->grid_row >= 0) {
           switch (wparam) {
             case VK_ESCAPE:
@@ -2945,7 +3062,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         }
         if (app->page == Page::database && app->db_field >= 0) {
           // Only the keys a single-line connection input needs; the rest keeps
-          // its normal meaning for the window.
+          // its normal meaning for the window. Shift extends the selection from the
+          // anchor and a plain arrow collapses it, exactly as on the form fields.
+          const std::size_t length = widen_utf8(db_field_text(*app, app->db_field)).size();
           switch (wparam) {
             case VK_ESCAPE:
             case VK_RETURN:
@@ -2953,44 +3072,62 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
               InvalidateRect(window, nullptr, FALSE);
               return 0;
             case VK_LEFT:
-              if (app->db_caret > 0) {
-                --app->db_caret;
+              if (shift) {
+                if (app->db_caret > 0) {
+                  --app->db_caret;
+                }
+              } else {
+                const Selection selection = db_selection_of(*app);
+                place_db_caret(*app, selection.empty() ? (app->db_caret > 0 ? app->db_caret - 1 : 0)
+                                                       : selection.begin);
               }
-              app->db_anchor = app->db_caret;
               InvalidateRect(window, nullptr, FALSE);
               return 0;
             case VK_RIGHT:
-              ++app->db_caret;
-              if (app->db_caret > widen_utf8(db_field_text(*app, app->db_field)).size()) {
-                app->db_caret = widen_utf8(db_field_text(*app, app->db_field)).size();
+              if (shift) {
+                ++app->db_caret;
+                clamp_db_caret(*app);
+              } else {
+                const Selection selection = db_selection_of(*app);
+                place_db_caret(*app, selection.empty() ? app->db_caret + 1 : selection.end);
               }
-              app->db_anchor = app->db_caret;
               InvalidateRect(window, nullptr, FALSE);
               return 0;
             case VK_HOME:
-              app->db_caret = 0;
-              app->db_anchor = 0;
+              if (shift) {
+                app->db_caret = 0;
+                clamp_db_caret(*app);
+              } else {
+                place_db_caret(*app, 0);
+              }
               InvalidateRect(window, nullptr, FALSE);
               return 0;
             case VK_END:
-              app->db_caret = widen_utf8(db_field_text(*app, app->db_field)).size();
-              app->db_anchor = app->db_caret;
+              if (shift) {
+                app->db_caret = length;
+              } else {
+                place_db_caret(*app, length);
+              }
               InvalidateRect(window, nullptr, FALSE);
               return 0;
-            case VK_DELETE:
-              // Delete-forward is intentionally not implemented on these inputs:
-              // the key is swallowed so the default window handling cannot act on
-              // it, and the text only changes through typing and backspace.
-              if (app->db_caret >= widen_utf8(db_field_text(*app, app->db_field)).size()) {
-                return 0;
+            case VK_DELETE: {
+              const Selection selection = db_selection_of(*app);
+              if (!selection.empty()) {
+                replace_db_selection(*app, {});
+              } else if (app->db_caret < length) {
+                std::wstring wide = widen_utf8(db_field_text(*app, app->db_field));
+                wide.erase(app->db_caret, 1);
+                set_db_field_text(*app, app->db_field, narrow_utf8(wide));
+                place_db_caret(*app, app->db_caret);
               }
+              InvalidateRect(window, nullptr, FALSE);
               return 0;
+            }
             case VK_TAB: {
               const int next = shift ? (app->db_field + kDbFieldCount - 1) % kDbFieldCount
                                      : (app->db_field + 1) % kDbFieldCount;
               app->db_field = next;
-              app->db_caret = widen_utf8(db_field_text(*app, next)).size();
-              app->db_anchor = app->db_caret;
+              place_db_caret(*app, widen_utf8(db_field_text(*app, next)).size());
               InvalidateRect(window, nullptr, FALSE);
               return 0;
             }
@@ -3008,23 +3145,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         if (app->page == Page::database && app->pending_row >= 0 && app->db_field < 0 &&
             wparam == VK_ESCAPE) {
           discard_pending_row(*app);
-          InvalidateRect(window, nullptr, FALSE);
-          return 0;
-        }
-        if (control && wparam == 'A') {
-          select_all(*app);
-          InvalidateRect(window, nullptr, FALSE);
-          return 0;
-        }
-        if (control && wparam == 'C') {
-          static_cast<void>(copy_to_clipboard(window, selected_text(*app)));
-          return 0;
-        }
-        if (control && wparam == 'V') {
-          const std::wstring clipboard = paste_from_clipboard(window);
-          if (!clipboard.empty()) {
-            replace_selection(*app, clipboard);
-          }
           InvalidateRect(window, nullptr, FALSE);
           return 0;
         }
@@ -3172,6 +3292,16 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
               clamp_caret(*app);
             }
           }
+          InvalidateRect(window, nullptr, FALSE);
+        }
+
+        // The same drag on a connection input. The pointer may leave the box, so
+        // the extent is clamped to the field's own text rather than to the hit test.
+        if (app->selecting && app->page == Page::database && app->db_field >= 0) {
+          const D2D1_RECT_F box = db_field_rect(size, app->db_field);
+          app->db_caret = caret_for_text(*app, widen_utf8(db_field_text(*app, app->db_field)),
+                                         box, cursor.x);
+          clamp_db_caret(*app);
           InvalidateRect(window, nullptr, FALSE);
         }
 
