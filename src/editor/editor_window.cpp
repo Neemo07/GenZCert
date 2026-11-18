@@ -2947,11 +2947,10 @@ void toggle_theme(App& app) {
       if (app.grid_row < 0) {
         begin_cell_edit(app, row, column);
       }
-      // A read-only key cell behaves like a text box: the press puts the caret
-      // where it landed and arms a drag, so the value can be selected with the
-      // pointer and copied. An editable cell keeps its draft caret, because the
-      // operator is about to type over the value rather than read it.
-      if (app.grid_read_only && app.grid_row >= 0 && app.grid_column >= 0) {
+      // Every cell behaves like a text box: the press puts the caret where it
+      // landed and arms a drag, so the value can be selected with the pointer
+      // whether or not the cell is writable.
+      if (app.grid_row >= 0 && app.grid_column >= 0) {
         place_grid_caret(app, caret_for_text(app, app.grid_edit, app.fmt_grid.Get(), 4.0F,
                                             grid_cell_rect(app, grid_area(size), app.grid_row,
                                                            app.grid_column),
@@ -3540,10 +3539,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           InvalidateRect(window, nullptr, FALSE);
         }
 
-        // The same drag on a read-only key cell: the anchor stays where the press
-        // put it and the caret follows the pointer, clamped to the value.
-        if (app->selecting && app->page == Page::database && app->grid_read_only &&
-            app->grid_row >= 0 && app->grid_column >= 0) {
+        // The same drag on an open cell: the anchor stays where the press put it
+        // and the caret follows the pointer, clamped to the value. A writable and
+        // a read-only cell select the same way.
+        if (app->selecting && app->page == Page::database && app->grid_row >= 0 &&
+            app->grid_column >= 0) {
           const D2D1_RECT_F cell =
               grid_cell_rect(*app, grid_area(size), app->grid_row, app->grid_column);
           app->grid_caret =

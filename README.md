@@ -281,13 +281,16 @@ build\msvc-debug\Debug\GenZCertConfigEditor.exe
   counts, then a table list opens `Module`, `Content`, `Division`, `Farm`,
   `FarmContent`, `Shard`, `ServerMachine`, `ServerBody`, or `ServerCord` as a grid
   (`SELECT TOP 200 *`, `NULL` shown greyed).
-- Click an editable cell to change it: Enter commits, Escape cancels. The cell edits
-  like a text box — click to place the caret, Ctrl+A, Ctrl+C, Ctrl+V, Backspace,
-  Delete, and Shift+arrow/Home/End to select — and a paste replaces the selection
-  instead of appending. A confirmation dialog names the table, column, old value,
+- Click an editable cell to change it: Enter commits, Escape cancels. Every cell
+  edits like a text box — the click places the caret where it landed, a drag
+  selects, a double click selects the whole value, and Ctrl+A, Ctrl+C, Ctrl+V,
+  Backspace, Delete, and Shift+arrow/Home/End work — so a paste or a keystroke
+  replaces the selection instead of appending. A confirmation dialog names the
+  table, column, old value,
   and new value, and the update is a parameterised `UPDATE`. A primary-key cell
-  opens in a read-only box: click to place the caret, drag or double-click to
-  select, and Ctrl+A/Ctrl+C to copy the id, while typing and pasting are ignored
+  opens in a read-only box: it takes the caret, drag, and double-click selection
+  like any other cell, and Ctrl+A/Ctrl+C copy the id, while typing and pasting
+  are ignored
   and Enter or Escape just closes it (PRD D-42). An emptied
   cell becomes `NULL`, and a row that changed after it was read is refused rather
   than overwritten (PRD D-24). The footer reports the result, including a foreign-key
