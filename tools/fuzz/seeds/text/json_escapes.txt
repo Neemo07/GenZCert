@@ -1,0 +1,8 @@
+{
+  "escapes": "quote\" backslash\\ slash\/ tab\t cr\r lf\n backspace\b formfeed\f",
+  "unicode": "cjk \u4e2d\u6587 emoji \ud83d\ude00 latin \u00c9",
+  "numbers": [0, -1, 1.5, 1e10, -0.25E-3, 9223372036854775807],
+  "nested": {"a": {"b": {"c": {"d": [true, false, null]}}}},
+  "empty_object": {},
+  "empty_array": []
+}

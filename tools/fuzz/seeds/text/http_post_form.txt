@@ -1,0 +1,5 @@
+POST /billing_silkdatacall.asp?JID=%2D7&JID=9 HTTP/1.1
+Host: localhost
+Content-Type: application/x-www-form-urlencoded
+Content-Length: 0
+

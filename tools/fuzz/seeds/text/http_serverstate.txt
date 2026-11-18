@@ -1,0 +1,4 @@
+GET /billing_serverstate.asp HTTP/1.1
+Host: billing.example.net
+Connection: close
+

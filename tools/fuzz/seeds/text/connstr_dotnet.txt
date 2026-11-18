@@ -1,0 +1,1 @@
+Data Source=127.0.0.1;Initial Catalog=SRO_VT_ACCOUNT;User ID=sa;Password=P@ss;word;Integrated Security=False;Encrypt=False;TrustServerCertificate=True;Application Name=GenZCert;Workstation ID=BILLING01

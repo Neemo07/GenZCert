@@ -1,0 +1,3 @@
+GET http://billing.example.net:8080/billing_serverstate.asp HTTP/1.0
+X-Forwarded-For: 10.0.0.1
+

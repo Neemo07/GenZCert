@@ -1,0 +1,15 @@
+{
+  "CertificationConnectionString": "Data Source=CHANGE_ME;Initial Catalog=SRO_CERTIFICATION;User ID=CHANGE_ME;Password=CHANGE_ME",
+  "OdbcDriver": "ODBC Driver 18 for SQL Server",
+  "Billing": {
+    "IP": "127.0.0.1",
+    "Port": 8080,
+    "ConnectionString": "Data Source=CHANGE_ME;Initial Catalog=SRO_VT_ACCOUNT;User ID=CHANGE_ME;Password=CHANGE_ME",
+    "WhitelistHosts": [
+      "localhost"
+    ],
+    "WhitelistIPs": [
+      "127.0.0.1"
+    ]
+  }
+}

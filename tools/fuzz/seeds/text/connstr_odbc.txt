@@ -1,0 +1,1 @@
+DRIVER={ODBC Driver 18 for SQL Server};server=tcp:db.example.net,1433;database=SRO_CERTIFICATION;uid=reader;pwd={P@ss;word}};Encrypt=yes;TrustServerCertificate=no;Unknown_Key=dropme;Trusted_Connection=yes

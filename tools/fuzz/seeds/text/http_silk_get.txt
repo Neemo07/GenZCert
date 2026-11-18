@@ -1,0 +1,6 @@
+GET /billing_silkdatacall.asp?JID=1234 HTTP/1.1
+Host: 127.0.0.1:8080
+User-Agent: SilkroadOnline
+Accept: */*
+Connection: close
+
