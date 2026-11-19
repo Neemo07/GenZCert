@@ -8,6 +8,9 @@
 
 namespace {
 
+using replace::editor::delete_row;
+using replace::editor::delete_statement;
+using replace::editor::DeleteRequest;
 using replace::editor::InsertRequest;
 using replace::editor::insert_row;
 using replace::editor::insert_statement;
@@ -16,10 +19,13 @@ using replace::editor::MaintenanceAction;
 using replace::editor::MaintenanceRequest;
 using replace::editor::maintenance_action_name;
 using replace::editor::maintenance_statement;
+using replace::editor::RowWriteRequest;
+using replace::editor::row_form_locked_column;
 using replace::editor::run_maintenance;
 using replace::editor::TableSpec;
 using replace::editor::table_spec;
 using replace::editor::update_statement;
+using replace::editor::write_row;
 
 }  // namespace
 
@@ -74,6 +80,27 @@ TEST_CASE("Key columns are not editable") {
   const std::vector<std::string> columns{"nID", "nMaxUser"};
   CHECK(update_statement(spec, "nID", columns) == std::nullopt);
   CHECK(update_statement(spec, "nMaxUser", columns).has_value());
+}
+
+TEST_CASE("An edit locks a key column and an insert does not") {
+  // Changing a key is a delete plus an insert, so an update never names one. An
+  // insert must name it: the schema's keys are plain NOT NULL integers with no
+  // identity, so locking them would make those tables impossible to add to.
+  const TableSpec spec = table_spec("Division");
+  const std::vector<std::string> columns{"nID", "szName", "szDBConfig"};
+  CHECK(row_form_locked_column(spec, columns, 0, false));
+  CHECK(!row_form_locked_column(spec, columns, 1, false));
+  CHECK(!row_form_locked_column(spec, columns, 0, true));
+  CHECK(!row_form_locked_column(spec, columns, 1, true));
+
+  // A composite key locks both of its parts on an edit.
+  const TableSpec composite = table_spec("FarmContent");
+  const std::vector<std::string> farm{"FarmID", "ContentID"};
+  CHECK(row_form_locked_column(composite, farm, 0, false));
+  CHECK(row_form_locked_column(composite, farm, 1, false));
+
+  // A column the result set does not carry is not a key of it.
+  CHECK(!row_form_locked_column(spec, columns, 99, false));
 }
 
 TEST_CASE("A column the result set does not carry is refused") {
@@ -164,6 +191,135 @@ TEST_CASE("An inconsistent insert row is refused before the driver is asked") {
   const replace::editor::InsertReport unknown_report = insert_row(connection, unknown);
   CHECK(!unknown_report.ok);
   CHECK(unknown_report.message.find("cannot be added to") != std::string::npos);
+}
+
+TEST_CASE("A whole-row update names every changed column in one statement") {
+  // The row form saves through this, so one row cannot be half applied: either
+  // every changed column is written or the statement is refused whole.
+  const TableSpec spec = table_spec("Shard");
+  const std::vector<std::string> columns{"nID", "szName", "nMaxUser"};
+  const std::optional<std::string> sql =
+      update_statement(spec, std::vector<std::string>{"szName", "nMaxUser"}, columns);
+  CHECK(sql.has_value());
+  CHECK_EQ(*sql, std::string("UPDATE [Shard] SET [szName] = ?, [nMaxUser] = ? WHERE [nID] = ?"));
+}
+
+TEST_CASE("A whole-row update refuses a key column and a column it does not carry") {
+  const TableSpec spec = table_spec("Shard");
+  const std::vector<std::string> columns{"nID", "szName", "nMaxUser"};
+
+  // Writing the key would move the row out from under everything that points at it.
+  CHECK(update_statement(spec, std::vector<std::string>{"nID", "szName"}, columns) ==
+        std::nullopt);
+  CHECK(update_statement(spec, std::vector<std::string>{"NotAColumn"}, columns) ==
+        std::nullopt);
+  // An empty set is not a statement, so the form reports "No change." instead.
+  CHECK(update_statement(spec, std::vector<std::string>{}, columns) == std::nullopt);
+}
+
+TEST_CASE("A delete names the whole key and nothing else") {
+  const TableSpec shard = table_spec("Shard");
+  const std::optional<std::string> single = delete_statement(shard);
+  CHECK(single.has_value());
+  CHECK_EQ(*single, std::string("DELETE FROM [Shard] WHERE [nID] = ?"));
+
+  // A composite key keeps both parts, so a delete cannot take more than one row.
+  const std::optional<std::string> composite = delete_statement(table_spec("FarmContent"));
+  CHECK(composite.has_value());
+  CHECK_EQ(*composite,
+           std::string("DELETE FROM [FarmContent] WHERE [FarmID] = ? AND [ContentID] = ?"));
+
+  // Without a key a delete would empty the table, so there is no statement.
+  CHECK(delete_statement(table_spec("NotATable")) == std::nullopt);
+}
+
+TEST_CASE("A delete refuses a key it cannot address before the driver is asked") {
+  // The connection is not open: a request that reached it would throw, so a
+  // refusal proves the check runs first.
+  replace::common::db::OdbcConnection connection;
+
+  DeleteRequest null_key;
+  null_key.spec = table_spec("Shard");
+  null_key.key_values = {"NULL"};
+  const replace::editor::DeleteReport null_report = delete_row(connection, null_key);
+  CHECK(!null_report.ok);
+  CHECK(null_report.message.find("NULL") != std::string::npos);
+
+  DeleteRequest text_key;
+  text_key.spec = table_spec("Shard");
+  text_key.key_values = {"1 OR 1=1"};
+  const replace::editor::DeleteReport text_report = delete_row(connection, text_key);
+  CHECK(!text_report.ok);
+  CHECK(text_report.message.find("not a number") != std::string::npos);
+
+  DeleteRequest partial;
+  partial.spec = table_spec("FarmContent");
+  partial.key_values = {"1"};
+  const replace::editor::DeleteReport partial_report = delete_row(connection, partial);
+  CHECK(!partial_report.ok);
+  CHECK(partial_report.message.find("not fully known") != std::string::npos);
+
+  DeleteRequest unknown;
+  unknown.spec = table_spec("NotATable");
+  unknown.key_values = {"1"};
+  const replace::editor::DeleteReport unknown_report = delete_row(connection, unknown);
+  CHECK(!unknown_report.ok);
+  CHECK(unknown_report.message.find("cannot be deleted from") != std::string::npos);
+}
+
+TEST_CASE("A whole-row write refuses a half-built request") {
+  // The connection is not open, so only the checks before the driver ran. Each of
+  // these is a request the form could build only by losing a column, and writing
+  // one would silently drop a value the operator typed.
+  replace::common::db::OdbcConnection connection;
+  const std::vector<std::string> columns{"nID", "szName", "nMaxUser"};
+
+  RowWriteRequest short_values;
+  short_values.spec = table_spec("Shard");
+  short_values.columns = columns;
+  short_values.set_columns = {"szName", "nMaxUser"};
+  short_values.loaded_values = {"Shard 1"};
+  short_values.new_values = {"Shard 2", "100"};
+  const replace::editor::CellWriteReport short_report = write_row(connection, short_values);
+  CHECK(short_report.outcome == replace::editor::WriteOutcome::rejected);
+  CHECK(short_report.message.find("inconsistent") != std::string::npos);
+
+  RowWriteRequest key_column;
+  key_column.spec = table_spec("Shard");
+  key_column.columns = columns;
+  key_column.set_columns = {"nID"};
+  key_column.loaded_values = {"1"};
+  key_column.new_values = {"2"};
+  CHECK(write_row(connection, key_column).outcome == replace::editor::WriteOutcome::rejected);
+
+  RowWriteRequest unaddressable;
+  unaddressable.spec = table_spec("Shard");
+  unaddressable.columns = columns;
+  unaddressable.set_columns = {"szName"};
+  unaddressable.loaded_values = {"Shard 1"};
+  unaddressable.new_values = {"Shard 2"};
+  unaddressable.key_values = {"one"};
+  const replace::editor::CellWriteReport key_report = write_row(connection, unaddressable);
+  CHECK(key_report.outcome == replace::editor::WriteOutcome::rejected);
+  CHECK(key_report.message.find("not a number") != std::string::npos);
+}
+
+TEST_CASE("An insert can bind SQL NULL for a ticked column") {
+  // A ticked NULL box must reach the driver as a NULL parameter, not as the four
+  // characters, or the column would hold the word instead of a missing value.
+  replace::common::db::OdbcConnection connection;
+
+  InsertRequest request;
+  request.spec = table_spec("Shard");
+  request.columns = {"szName"};
+  request.values = {"NULL"};
+  request.nulls = {true};
+  const replace::editor::InsertReport report = insert_row(connection, request);
+  // The closed connection is what failed, which proves the request was accepted.
+  CHECK(!report.ok);
+  CHECK(report.message.find("The new row is inconsistent") == std::string::npos);
+  CHECK(report.message.find("Fill in at least one cell") == std::string::npos);
+  CHECK(report.message.find("cannot be added to") == std::string::npos);
 }
 
 TEST_CASE("Every maintenance action names its procedure through the call escape") {

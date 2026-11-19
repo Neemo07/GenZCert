@@ -49,6 +49,18 @@ struct TableSpec final {
 /// key a write statement cannot be built.
 [[nodiscard]] TableSpec table_spec(std::string_view name);
 
+/// True when the row form must lock `column`: it is a key of `spec` and the form is
+/// editing an existing row.
+///
+/// An update never names a key, because changing one is a delete plus an insert. An
+/// insert must name it: every key in the shipped schema except `FarmContent.nID` is a
+/// plain `NOT NULL` integer with no identity and no default, so a form that refused it
+/// could not add a row to those tables at all. The window's paint, hit test, key
+/// handler, and focus choice all ask this one predicate, so they cannot disagree.
+[[nodiscard]] bool row_form_locked_column(const TableSpec& spec,
+                                          const std::vector<std::string>& columns,
+                                          std::size_t column, bool insert);
+
 /// `UPDATE [table] SET [column] = ? WHERE [key1] = ? AND ...`.
 ///
 /// Every value is a positional parameter, so no cell text is ever spliced into
@@ -58,6 +70,14 @@ struct TableSpec final {
 /// every row.
 [[nodiscard]] std::optional<std::string> update_statement(
     const TableSpec& spec, std::string_view column,
+    const std::vector<std::string>& columns);
+
+/// The same statement for several columns at once:
+/// `UPDATE [table] SET [c1] = ?, [c2] = ? WHERE [key1] = ?`. The row form saves
+/// every column it edits in one statement, so a half-applied row is impossible.
+/// Any key column, an unknown column, or an empty set returns `std::nullopt`.
+[[nodiscard]] std::optional<std::string> update_statement(
+    const TableSpec& spec, const std::vector<std::string>& set_columns,
     const std::vector<std::string>& columns);
 
 /// True when `text` is SQL `NULL` as the grid spells it. The grid shows NULL in
@@ -105,11 +125,14 @@ struct CellWriteRequest final {
     const TableSpec& spec, const std::vector<std::string>& columns);
 
 /// One request to add a row. `columns` and `values` are parallel and in grid
-/// order; a column left out is one the operator left empty.
+/// order; a column left out is one the operator left empty. `nulls` is parallel
+/// too and may be shorter or empty: an entry that is true binds SQL NULL instead
+/// of the text, which is what the row form's NULL tick asks for.
 struct InsertRequest final {
   TableSpec spec;
   std::vector<std::string> columns;
   std::vector<std::string> values;
+  std::vector<bool> nulls;
 };
 
 /// Result of one insert: a flag plus a message for the status bar. The message
@@ -123,6 +146,56 @@ struct InsertReport final {
 /// duplicate key or a constraint violation is reported rather than thrown.
 [[nodiscard]] InsertReport insert_row(replace::common::db::OdbcConnection& connection,
                                       const InsertRequest& request);
+
+/// `DELETE FROM [table] WHERE [key1] = ? AND ...`.
+///
+/// `std::nullopt` when the table has no key the editor knows: without one a
+/// delete would remove every row. The key values are positional parameters.
+[[nodiscard]] std::optional<std::string> delete_statement(const TableSpec& spec);
+
+/// One request to remove a row, identified by its key values in
+/// `spec.key_columns` order.
+struct DeleteRequest final {
+  TableSpec spec;
+  std::vector<std::string> key_values;
+};
+
+/// Result of one delete: a flag plus a message for the status bar.
+struct DeleteReport final {
+  bool ok = false;
+  std::string message;
+};
+
+/// Deletes one row through `connection`.
+///
+/// The row is looked up first, so a key that matches nothing or matches more
+/// than one row is reported and nothing is removed. A key that is NULL or not a
+/// number is refused before the probe is built, the same rule cell writes use.
+[[nodiscard]] DeleteReport delete_row(replace::common::db::OdbcConnection& connection,
+                                      const DeleteRequest& request);
+
+/// One request to change several cells of one row at once. `set_columns`,
+/// `new_values`, and `nulls` are parallel; `loaded_values` is the same length and
+/// holds what the grid read, in the same order. A true entry in `nulls` binds SQL
+/// NULL for that column instead of the text.
+struct RowWriteRequest final {
+  TableSpec spec;
+  std::vector<std::string> columns;
+  std::vector<std::string> set_columns;
+  std::vector<std::string> loaded_values;
+  std::vector<std::string> new_values;
+  std::vector<bool> nulls;
+  /// Right-hand sides of the key equality, in `spec.key_columns` order.
+  std::vector<std::string> key_values;
+};
+
+/// Writes one row's cells in a single statement, so a row cannot be half applied.
+///
+/// The set columns are re-read first and compared with `loaded_values`, exactly
+/// as `write_cell` does, so a row somebody else changed is reported instead of
+/// silently overwritten.
+[[nodiscard]] CellWriteReport write_row(replace::common::db::OdbcConnection& connection,
+                                        const RowWriteRequest& request);
 
 /// The maintenance procedures the certification schema exposes. Each one is a
 /// thin wrapper over an `UPDATE`, so they are the supported way to change the

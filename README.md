@@ -295,12 +295,18 @@ build\msvc-debug\Debug\GenZCertConfigEditor.exe
   cell becomes `NULL`, and a row that changed after it was read is refused rather
   than overwritten (PRD D-24). The footer reports the result, including a foreign-key
   violation.
-- `Add row` appends an empty row you fill in locally; the button then reads
-  `Insert row`. Only the cells you filled in are named in the `INSERT`, so an
-  identity column or a default keeps the server's value and an empty cell is left
-  out instead of being written as an empty string. Key columns can be set on the new
-  row only, Escape discards it, and a successful insert re-reads the table
-  (PRD D-27).
+- `Add row`, `Edit row`, and `Delete row` sit in the band under the table list and
+  open one modal form: a box for every column, a `NULL` tick on each, and
+  `Cancel`/`Insert row`/`Save row` in its footer. A box left empty is left out of the
+  statement, so an identity column or a default keeps the server's value, and a
+  ticked box writes real SQL `NULL` instead of the four characters. `Edit row` and
+  `Delete row` act on the row you last pressed in the grid; a whole-row edit is one
+  parameterised `UPDATE` naming only the columns that changed, and a delete refuses
+  unless the key matches exactly one row — the same rule a single-cell write uses. A
+  key box is read-only while editing but can be selected and copied, and an add must
+  fill the key, because the schema's keys are plain `NOT NULL` integers with no
+  identity. Both actions ask first and name what they will do
+  (PRD D-27, D-44).
 - `Shard maintenance` holds the three supported procedures, with the values checked
   before the call: `_UpdateAgentCount` (1–8 agents), `_UpdateShardMaxUser`
   (shard id 0–32767, 1–32767 users), and `_UpdateShardName` (shard id, 1–32

@@ -65,6 +65,9 @@ constexpr float kPadding = 20.0F;
 constexpr float kButtonHeight = 34.0F;
 constexpr float kGridRowHeight = 24.0F;
 constexpr float kGridHeaderHeight = 26.0F;
+/// Width of a scroll bar's track. Narrow enough not to eat a cell, wide enough to
+/// grab with the pointer.
+constexpr float kScrollbarWidth = 6.0F;
 
 /// One form row. `right` is `Field::count` for a full-width field.
 struct FormRow final {
@@ -223,9 +226,35 @@ struct App final {
   bool confirming_write = false;
   std::string pending_write;
   std::string pending_write_description;
-  /// Index in `table.rows` of the row being added, or -1. Edits to that row are
-  /// local until `Insert row` is pressed, so a half-typed row is never sent.
-  int pending_row = -1;
+  /// Index in `table.rows` of the row the operator last clicked a cell in, or -1.
+  /// `Edit row` and `Delete row` act on it, and the paint marks it so the target
+  /// of those two buttons is never ambiguous.
+  int grid_selected_row = -1;
+  /// Open row form: the row being added (when `form_insert`) or the loaded row
+  /// being edited, plus the draft of every column. The draft holds the whole row,
+  /// so the form can show every field at once and write them in one statement.
+  bool row_form_open = false;
+  bool row_form_insert = false;
+  int row_form_row = -1;
+  std::vector<std::string> row_form_values;
+  std::vector<bool> row_form_nulls;
+  /// Which field of the row form has focus, and its caret and anchor. -1 is the
+  /// form itself with nothing focused.
+  int row_form_field = -1;
+  std::size_t row_form_caret = 0;
+  std::size_t row_form_anchor = 0;
+  /// Scroll of the row form's field list, so a table with more columns than fit
+  /// can still be filled in.
+  float row_form_scroll = 0.0F;
+  bool row_form_drag = false;
+  /// Hot spots of the row form: the field under the pointer, the NULL box of a
+  /// field, and the four buttons. -1 / false when none is under it.
+  int row_form_hot = -1;
+  int row_form_null_hot = -1;
+  bool row_form_save_hot = false;
+  bool row_form_cancel_hot = false;
+  /// Set by the form when a required value is missing, so the paint can point at it.
+  int row_form_error = -1;
   /// Shard-maintenance inputs. They drive the three stored procedures rather than
   /// a cell, so they live beside `table`, not in it.
   std::string maint_agent_count = "1";
@@ -249,7 +278,9 @@ struct App final {
   int hot_table = -1;
   /// Which of the three maintenance buttons is under the pointer, or -1.
   int maint_hot = -1;
-  bool insert_hot = false;
+  /// Which of the three row buttons under the table list is under the pointer, or
+  /// -1. They open the row form, or delete the selected row.
+  int row_action_hot = -1;
 
   /// Field the last failed save complained about, cleared on the next edit.
   Field error_field = Field::count;
@@ -302,6 +333,14 @@ struct App final {
   return app.dark_theme ? kDarkPalette : kLightPalette;
 }
 
+/// The open row form's field's selected range, declared here because the form
+/// paints the selection before the input helpers are defined.
+[[nodiscard]] Selection row_form_selection_of(const App& app);
+
+/// Puts the row form's caret at `position`, declared here because the form's key
+/// handling runs before the input helpers are defined.
+void place_row_form_caret(App& app, std::size_t position);
+
 /// The cell draft's selected range, declared here because the grid paints it
 /// before the input helpers are defined.
 [[nodiscard]] Selection grid_selection_of(const App& app);
@@ -314,6 +353,10 @@ void cancel_cell_edit(App& app);
                            int& row, int& column);
 void begin_cell_edit(App& app, int row, int column);
 void commit_cell_edit(App& app);
+
+/// Closes the row form. Declared here because `load_table` and
+/// `disconnect_database` both close it before the form's own code is defined.
+void close_row_form(App& app, bool cancel);
 
 // ---------------------------------------------------------------------------
 // Conversions and small helpers
@@ -672,12 +715,26 @@ inline constexpr replace::editor::MaintenanceAction kMaintenanceButtons[kMainten
                      std::max(db_browser_top(size) + 1.0F, db_block_bottom(size)));
 }
 
-/// Scrollable band of the table list, below the `TABLES` caption and the insert
-/// button. Rows are clipped to it and the wheel scrolls inside it.
+// ---------------------------------------------------------------------------
+// Table list and row actions
+// ---------------------------------------------------------------------------
+
+/// Height of the row-action band at the bottom of the table list: `Add row` and
+/// `Edit row` on one line, `Delete row` under them, plus the gap above. The list
+/// is too narrow to hold three labels side by side.
+constexpr float row_action_band_height() { return 2.0F * kButtonHeight + 6.0F + 12.0F; }
+
+/// One of the three row buttons under the table list. They are found by index
+/// rather than by name, in draw and click order.
+inline constexpr int kRowActionCount = 3;
+
+/// Scrollable band of the table list, below the `TABLES` caption, above the row
+/// action buttons. Rows are clipped to it and the wheel scrolls inside it.
 [[nodiscard]] D2D1_RECT_F table_rows_view_rect(D2D1_SIZE_F size) {
   const D2D1_RECT_F list = table_list_rect(size);
   return D2D1::RectF(list.left + 6.0F, list.top + 38.0F, list.right - 14.0F,
-                     std::max(list.top + 39.0F, list.bottom - 6.0F));
+                     std::max(list.top + 39.0F,
+                              list.bottom - 6.0F - row_action_band_height()));
 }
 
 /// Row of one table in the list, already in screen space and offset by the list
@@ -699,14 +756,58 @@ inline constexpr replace::editor::MaintenanceAction kMaintenanceButtons[kMainten
   return std::max(0.0F, static_cast<float>(count) * 28.0F + 28.0F - height);
 }
 
-/// `Add row` / `Insert row`, on the header line of the table list. It belongs to
-/// the selected table, so it lives with the list rather than over the grid where
-/// it would cover a column header.
-[[nodiscard]] D2D1_RECT_F insert_button_rect(D2D1_SIZE_F size) {
+[[nodiscard]] const wchar_t* row_action_label(int index) {
+  switch (index) {
+    case 0:
+      return L"Add row";
+    case 1:
+      return L"Edit row";
+    case 2:
+      return L"Delete row";
+    default:
+      return L"";
+  }
+}
+
+/// Button rectangle of one row action, in the band under the table list.
+[[nodiscard]] D2D1_RECT_F row_action_rect(D2D1_SIZE_F size, int index) {
   const D2D1_RECT_F list = table_list_rect(size);
+  constexpr float kGap = 6.0F;
+  const float left = list.left + 8.0F;
   const float right = list.right - 8.0F;
-  const float top = list.top + 10.0F;
-  return D2D1::RectF(right - 104.0F, top, right, top + 22.0F);
+  const float top = list.bottom - 6.0F - 2.0F * kButtonHeight - kGap;
+  if (index >= 2) {
+    return D2D1::RectF(left, top + kButtonHeight + kGap, right,
+                       top + 2.0F * kButtonHeight + kGap);
+  }
+  const float width = (right - left - kGap) / 2.0F;
+  const float x = left + static_cast<float>(index) * (width + kGap);
+  return D2D1::RectF(x, top, x + width, top + kButtonHeight);
+}
+
+/// True when the table can be written at all: a key the editor knows. Without one
+/// an add, an edit, and a delete would all be refused by the data layer, so the
+/// buttons are drawn inert instead of failing after a confirmation.
+[[nodiscard]] bool table_rows_writable(const App& app) {
+  return app.connected && !app.table.columns.empty() &&
+         !replace::editor::table_spec(app.table.name).key_columns.empty();
+}
+
+/// Whether one row action may run right now.
+[[nodiscard]] bool row_action_enabled(const App& app, int index) {
+  if (!table_rows_writable(app)) {
+    return false;
+  }
+  switch (index) {
+    case 0:
+      return true;
+    case 1:
+    case 2:
+      return app.grid_selected_row >= 0 &&
+             static_cast<std::size_t>(app.grid_selected_row) < app.table.rows.size();
+    default:
+      return false;
+  }
 }
 
 /// Grid area right of the table list.
@@ -717,12 +818,94 @@ inline constexpr replace::editor::MaintenanceAction kMaintenanceButtons[kMainten
 }
 
 // ---------------------------------------------------------------------------
-// Scroll bars: drawn thumbs, wheel and drag
+// Row form: every column of one row, edited at once
 // ---------------------------------------------------------------------------
 
-/// Width of a scroll bar's track. Narrow enough not to eat a cell, wide enough to
-/// grab with the pointer.
-constexpr float kScrollbarWidth = 6.0F;
+/// Height of one row of the form: a label line above the input box.
+constexpr float kRowFormPitch = 15.0F + 6.0F + kBoxHeight + 10.0F;
+
+/// The card the form is drawn in. It covers everything below the connection
+/// inputs, because the form is a modal task: the table list, the grid and the
+/// shard maintenance block behind it take no clicks while it is open.
+[[nodiscard]] D2D1_RECT_F row_form_rect(D2D1_SIZE_F size) {
+  const D2D1_RECT_F content = content_rect(size);
+  return D2D1::RectF(content.left + 26.0F, db_browser_top(size), content.right - 26.0F,
+                     std::max(db_browser_top(size) + 1.0F, content.bottom - 20.0F));
+}
+
+/// The scrollable band of fields, between the caption and the button row.
+[[nodiscard]] D2D1_RECT_F row_form_view_rect(D2D1_SIZE_F size) {
+  const D2D1_RECT_F card = row_form_rect(size);
+  return D2D1::RectF(card.left + 14.0F, card.top + 52.0F, card.right - 14.0F,
+                     card.bottom - 60.0F);
+}
+
+/// One field's input box, already offset by the form's scroll. Drawing and
+/// hit-testing share it so a field cannot be painted where it cannot be clicked.
+/// The box stops short of the band's right edge, which the scroll bar owns.
+[[nodiscard]] D2D1_RECT_F row_form_box_rect(const App& app, D2D1_SIZE_F size, int index) {
+  const D2D1_RECT_F view = row_form_view_rect(size);
+  const float top =
+      view.top + 15.0F - app.row_form_scroll + static_cast<float>(index) * kRowFormPitch;
+  return D2D1::RectF(view.left, top, view.right - kScrollbarWidth - 6.0F, top + kBoxHeight);
+}
+
+/// Width the `NULL` tick and its word take at the right end of every field box.
+/// The value stays reserved inside the box even when the tick is not drawn.
+constexpr float kRowFormNullWidth = 96.0F;
+
+/// `NULL` tick of one field, at the right end of its box.
+[[nodiscard]] D2D1_RECT_F row_form_null_rect(const App& app, D2D1_SIZE_F size, int index) {
+  const D2D1_RECT_F box = row_form_box_rect(app, size, index);
+  return D2D1::RectF(box.right - kRowFormNullWidth, box.top, box.right - 6.0F, box.bottom);
+}
+
+/// The field list's own scroll bar, on the right edge of the band.
+[[nodiscard]] D2D1_RECT_F row_form_scrollbar_rect(D2D1_SIZE_F size) {
+  const D2D1_RECT_F view = row_form_view_rect(size);
+  return D2D1::RectF(view.right - kScrollbarWidth, view.top, view.right, view.bottom);
+}
+
+/// How far the field list can scroll: one pitch per field, minus the band.
+[[nodiscard]] float row_form_scroll_limit(const App& app, D2D1_SIZE_F size) {
+  const D2D1_RECT_F view = row_form_view_rect(size);
+  const float visible = std::max(0.0F, view.bottom - view.top);
+  const float total =
+      static_cast<float>(app.row_form_values.size()) * kRowFormPitch + kBoxHeight;
+  return std::max(0.0F, total - visible);
+}
+
+/// `Save row` / `Insert row`, at the bottom right of the card.
+[[nodiscard]] D2D1_RECT_F row_form_save_rect(D2D1_SIZE_F size) {
+  const D2D1_RECT_F card = row_form_rect(size);
+  return D2D1::RectF(card.right - 14.0F - 112.0F, card.bottom - 46.0F, card.right - 14.0F,
+                     card.bottom - 14.0F);
+}
+
+/// `Cancel`, left of the save button.
+[[nodiscard]] D2D1_RECT_F row_form_cancel_rect(D2D1_SIZE_F size) {
+  const D2D1_RECT_F save = row_form_save_rect(size);
+  return D2D1::RectF(save.left - 10.0F - 92.0F, save.top, save.left - 10.0F, save.bottom);
+}
+
+/// Which field of the row form is under the pointer, or -1. A field scrolled out
+/// of the band is not clickable, so the hit test stays inside the view.
+[[nodiscard]] int row_form_field_at(const App& app, D2D1_SIZE_F size, D2D1_POINT_2F cursor) {
+  const D2D1_RECT_F view = row_form_view_rect(size);
+  if (!inside(cursor, view)) {
+    return -1;
+  }
+  for (std::size_t index = 0; index < app.row_form_values.size(); ++index) {
+    if (inside(cursor, row_form_box_rect(app, size, static_cast<int>(index)))) {
+      return static_cast<int>(index);
+    }
+  }
+  return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Scroll bars: drawn thumbs, wheel and drag
+// ---------------------------------------------------------------------------
 /// Shortest thumb, so a very long table keeps a visible handle rather than a dot.
 constexpr float kScrollbarMinThumb = 24.0F;
 
@@ -1198,7 +1381,8 @@ void load_table(App& app, int index) {
   app.grid_scroll = 0.0F;
   app.grid_vscroll = 0.0F;
   app.table_vscroll = 0.0F;
-  app.pending_row = -1;
+  app.grid_selected_row = -1;
+  close_row_form(app, false);
   cancel_cell_edit(app);
 
   if (!app.database || !app.database->is_open()) {
@@ -1291,7 +1475,8 @@ void disconnect_database(App& app) {
   app.grid_column = -1;
   app.grid_edit.clear();
   app.grid_read_only = false;
-  app.pending_row = -1;
+  app.grid_selected_row = -1;
+  close_row_form(app, false);
   app.database_note = "Not connected.";
   set_status(app, false, "Disconnected.");
 }
@@ -1338,13 +1523,12 @@ void begin_cell_edit(App& app, int row, int column) {
     return;
   }
   const auto spec = replace::editor::table_spec(app.table.name);
-  // A key of the row being added is editable: an insert is allowed to state it,
-  // and a table without an identity column needs it. Only a *loaded* row keeps
-  // its key read-only, because changing it would orphan the rows that point at it.
-  const bool pending = row == app.pending_row;
+  // Every row in the grid is a row the server returned, so its key is read-only:
+  // changing one would orphan the rows that point at it. A new row is typed into
+  // the row form instead, where every box including the key can be filled in.
   app.grid_read_only =
-      !pending && std::find(spec.key_columns.begin(), spec.key_columns.end(),
-                            columns[static_cast<std::size_t>(column)]) != spec.key_columns.end();
+      std::find(spec.key_columns.begin(), spec.key_columns.end(),
+                columns[static_cast<std::size_t>(column)]) != spec.key_columns.end();
   if (app.grid_read_only) {
     set_status(app, false,
                spec.key_columns.size() > 1
@@ -1432,14 +1616,7 @@ void commit_cell_edit(App& app) {
     return;
   }
 
-  // A cell of the row being added is local only: nothing is written until
-  // `Insert row`, so the draft goes back into the row and the edit closes.
-  if (app.grid_row == app.pending_row) {
-    app.table.rows[row][column] = narrow_utf8(app.grid_edit);
-    cancel_cell_edit(app);
-    return;
-  }
-
+  // Every row in the grid came from the server, so a draft is always a write.
   const std::string loaded = app.table.rows[row][column];
   const std::string draft = narrow_utf8(app.grid_edit);
   // An emptied cell becomes SQL NULL rather than the four characters `NULL`.
@@ -1503,99 +1680,297 @@ void commit_cell_edit(App& app) {
   return value;
 }
 
-/// Throws away the row being added. Nothing was written, so this is only a local
-/// drop, which is what Escape and a table switch both do.
-void discard_pending_row(App& app) {
-  if (app.pending_row < 0) {
+/// Closes the row form without writing. `cancel` says whether the operator asked
+/// for it, so a reload can close the form without a misleading status line.
+void close_row_form(App& app, bool cancel) {
+  if (!app.row_form_open) {
     return;
   }
-  const auto index = static_cast<std::size_t>(app.pending_row);
-  if (index < app.table.rows.size()) {
-    app.table.rows.erase(app.table.rows.begin() + static_cast<std::ptrdiff_t>(index));
+  app.row_form_open = false;
+  app.row_form_insert = false;
+  app.row_form_row = -1;
+  app.row_form_values.clear();
+  app.row_form_nulls.clear();
+  app.row_form_field = -1;
+  app.row_form_caret = 0;
+  app.row_form_anchor = 0;
+  app.row_form_scroll = 0.0F;
+  app.row_form_error = -1;
+  app.row_form_hot = -1;
+  app.row_form_null_hot = -1;
+  app.row_form_save_hot = false;
+  app.row_form_cancel_hot = false;
+  if (cancel) {
+    set_status(app, false, "Row form closed. Nothing was written.");
   }
-  app.pending_row = -1;
-  cancel_cell_edit(app);
-  set_status(app, false, "The new row was discarded.");
 }
 
-/// Starts a new row. It is appended to the loaded table and edited locally, so a
-/// half-filled row is never sent; `Insert row` is what writes it.
-void add_pending_row(App& app) {
+/// True when `column` is one of the table's key columns, which the form shows but
+/// never writes: changing a primary key is a delete plus an insert.
+[[nodiscard]] bool row_form_key_column(const App& app, std::size_t column) {
+  if (column >= app.table.columns.size()) {
+    return false;
+  }
+  const auto spec = replace::editor::table_spec(app.table.name);
+  return std::find(spec.key_columns.begin(), spec.key_columns.end(),
+                   app.table.columns[column]) != spec.key_columns.end();
+}
+
+/// True when this form shows `column` but cannot be typed into: it is a key of the
+/// loaded table and the form is editing an existing row. An add must be able to name
+/// the key, because most keys in this schema have no identity and no default.
+[[nodiscard]] bool row_form_locked_column(const App& app, std::size_t column) {
+  return replace::editor::row_form_locked_column(replace::editor::table_spec(app.table.name),
+                                                 app.table.columns, column,
+                                                 app.row_form_insert);
+}
+
+/// Index of the first column the form can edit, or 0 when every column is locked.
+/// Opening the form on a locked box would put the caret in a field that refuses text.
+[[nodiscard]] int row_form_first_editable(const App& app) {
+  for (std::size_t column = 0; column < app.table.columns.size(); ++column) {
+    if (!row_form_locked_column(app, column)) {
+      return static_cast<int>(column);
+    }
+  }
+  return 0;
+}
+
+/// Opens the form on a new row of the current table. Every field starts empty,
+/// which the insert path reads as "leave this column to the database".
+void open_row_form_insert(App& app) {
   if (!app.connected || app.table.columns.empty()) {
     set_status(app, true, "Choose a table before adding a row.");
     return;
   }
-  if (app.pending_row >= 0) {
-    set_status(app, false, "The new row is already open: fill it in, then press Insert row.");
-    return;
-  }
-  app.table.rows.emplace_back(app.table.columns.size(), std::string{});
-  app.pending_row = static_cast<int>(app.table.rows.size()) - 1;
+  close_row_form(app, false);
+  app.row_form_open = true;
+  app.row_form_insert = true;
+  app.row_form_row = -1;
+  app.row_form_values.assign(app.table.columns.size(), std::string{});
+  app.row_form_nulls.assign(app.table.columns.size(), false);
+  app.row_form_field = row_form_first_editable(app);
+  app.row_form_caret = 0;
+  app.row_form_anchor = 0;
+  app.row_form_scroll = 0.0F;
+  app.row_form_error = -1;
   cancel_cell_edit(app);
-  // Scroll the new row into view: it is appended at the bottom of the table.
-  app.grid_vscroll = grid_vscroll_limit(app, client_size(app));
+  app.db_field = -1;
   set_status(app, false,
-             "New row: fill in the cells you want, then press Insert row. Empty cells are "
-             "left out of the INSERT, so identity and default values apply.");
+             "New row: fill in the boxes you want, then press Insert row. A box left empty "
+             "is not written, so identity and default values apply.");
 }
 
-/// Sends the row being added. Only the cells the operator filled in are named, so
-/// an identity column or a column with a default is left to the database.
-void insert_pending_row(App& app) {
-  if (app.pending_row < 0) {
+/// Opens the form on a loaded row. The key columns are shown but not editable,
+/// which is why the whole-row update never names one.
+void open_row_form_edit(App& app, int row) {
+  if (row < 0 || static_cast<std::size_t>(row) >= app.table.rows.size()) {
+    set_status(app, true, "Select a row in the grid first.");
     return;
   }
-  if (app.grid_row == app.pending_row) {
-    commit_cell_edit(app);
+  close_row_form(app, false);
+  const auto& loaded = app.table.rows[static_cast<std::size_t>(row)];
+  app.row_form_open = true;
+  app.row_form_insert = false;
+  app.row_form_row = row;
+  app.row_form_values.assign(app.table.columns.size(), std::string{});
+  app.row_form_nulls.assign(app.table.columns.size(), false);
+  for (std::size_t column = 0; column < app.table.columns.size() && column < loaded.size();
+       ++column) {
+    // `NULL` becomes a tick rather than the four characters, so saving a row with a
+    // NULL cell writes NULL back instead of the word.
+    if (replace::editor::is_null_text(loaded[column])) {
+      app.row_form_nulls[column] = true;
+      continue;
+    }
+    app.row_form_values[column] = loaded[column];
   }
-  const auto index = static_cast<std::size_t>(app.pending_row);
-  if (!app.database || index >= app.table.rows.size()) {
-    app.pending_row = -1;
+  app.row_form_field = row_form_first_editable(app);
+  app.row_form_caret = 0;
+  app.row_form_anchor = 0;
+  app.row_form_scroll = 0.0F;
+  app.row_form_error = -1;
+  cancel_cell_edit(app);
+  app.db_field = -1;
+  set_status(app, false, "Editing row " + std::to_string(row + 1) + " of " +
+                             app.table.name + ". The key columns are not changed here.");
+}
+
+/// Sends the open form: an INSERT with the filled boxes, or one UPDATE of every
+/// non-key column that changed.
+void save_row_form(App& app) {
+  if (!app.row_form_open) {
+    return;
+  }
+  if (!app.database) {
     set_status(app, true, "Not connected. Press Connect first.");
     return;
   }
 
-  replace::editor::InsertRequest request;
-  request.spec = replace::editor::table_spec(app.table.name);
-  for (std::size_t column = 0; column < app.table.columns.size(); ++column) {
-    const std::string& value = app.table.rows[index][column];
-    // An empty cell and a cell reading NULL both mean "leave this column to the
-    // database", which is how an identity or defaulted column is filled in.
-    if (value.empty() || replace::editor::is_null_text(value)) {
+  const auto spec = replace::editor::table_spec(app.table.name);
+  const std::size_t columns = app.table.columns.size();
+
+  if (app.row_form_insert) {
+    replace::editor::InsertRequest request;
+    request.spec = spec;
+    for (std::size_t column = 0; column < columns; ++column) {
+      const bool is_null = app.row_form_nulls[column];
+      // An empty box that is not ticked means "leave this column out", which is
+      // what lets an identity or a defaulted column be filled by the database.
+      if (!is_null && app.row_form_values[column].empty()) {
+        continue;
+      }
+      request.columns.push_back(app.table.columns[column]);
+      request.values.push_back(app.row_form_values[column]);
+      request.nulls.push_back(is_null);
+    }
+    if (request.columns.empty()) {
+      set_status(app, true, "Fill in at least one box of the new row first.");
+      return;
+    }
+
+    std::string description = "Add a row to " + app.table.name + "?\n";
+    for (std::size_t column = 0; column < request.columns.size(); ++column) {
+      description += "\n  " + request.columns[column] + " = " +
+                     (request.nulls[column] ? std::string("NULL")
+                                            : request.values[column]);
+    }
+    description +=
+        "\n\nBoxes left empty are not included, so identity and default values apply."
+        "\nThis writes to the live certification database.";
+    if (!confirm_write(app.window, description)) {
+      set_status(app, false, "Insert cancelled. The form is still open.");
+      return;
+    }
+
+    const replace::editor::InsertReport report =
+        replace::editor::insert_row(*app.database, request);
+    if (!report.ok) {
+      // The form stays open so the operator can fix what the server rejected.
+      set_status(app, true, report.message);
+      return;
+    }
+    close_row_form(app, false);
+    const int selected = app.selected_table;
+    load_table(app, selected);
+    set_status(app, false, report.message + " " + app.table.name + " now has " +
+                               std::to_string(app.table.rows.size()) + " row(s).");
+    return;
+  }
+
+  const auto row = static_cast<std::size_t>(app.row_form_row);
+  if (row >= app.table.rows.size()) {
+    close_row_form(app, false);
+    set_status(app, true, "That row is no longer loaded. Reload the table.");
+    return;
+  }
+  const auto& loaded = app.table.rows[row];
+
+  replace::editor::RowWriteRequest request;
+  request.spec = spec;
+  request.columns = app.table.columns;
+  request.key_values = row_key_values(app, app.row_form_row);
+  for (std::size_t column = 0; column < columns; ++column) {
+    // The key is not written and an untouched box is not named, so the statement
+    // only carries what the operator actually changed.
+    if (row_form_key_column(app, column) || column >= loaded.size()) {
       continue;
     }
-    request.columns.push_back(app.table.columns[column]);
-    request.values.push_back(value);
+    const bool is_null = app.row_form_nulls[column];
+    const std::string draft = is_null ? std::string("NULL") : app.row_form_values[column];
+    if (draft == loaded[column]) {
+      continue;
+    }
+    request.set_columns.push_back(app.table.columns[column]);
+    request.loaded_values.push_back(loaded[column]);
+    request.new_values.push_back(app.row_form_values[column]);
+    request.nulls.push_back(is_null);
   }
-  if (request.columns.empty()) {
-    set_status(app, true, "Fill in at least one cell of the new row first.");
+  if (request.set_columns.empty()) {
+    close_row_form(app, false);
+    set_status(app, false, "No change.");
     return;
   }
 
-  std::string description = "Add a row to " + app.table.name + "?\n";
-  for (std::size_t column = 0; column < request.columns.size(); ++column) {
-    description += "\n  " + request.columns[column] + " = " + request.values[column];
+  std::string description = "Update row " + std::to_string(app.row_form_row + 1) + " of " +
+                            app.table.name + "?\n";
+  for (std::size_t column = 0; column < request.set_columns.size(); ++column) {
+    const std::size_t loaded_index =
+        static_cast<std::size_t>(std::find(app.table.columns.begin(), app.table.columns.end(),
+                                           request.set_columns[column]) -
+                                 app.table.columns.begin());
+    description += "\n  " + request.set_columns[column] + "\n    from: " +
+                   loaded[loaded_index] + "\n    to:   " +
+                   (request.nulls[column] ? std::string("NULL")
+                                          : request.new_values[column]);
   }
-  description +=
-      "\n\nCells left empty or reading NULL are not included, so identity and default "
-      "values apply.\nThis writes to the live certification database.";
+  description += "\n\nThis writes to the live certification database.";
   if (!confirm_write(app.window, description)) {
-    set_status(app, false, "Insert cancelled.");
+    set_status(app, false, "Save cancelled. The form is still open.");
     return;
   }
 
-  const replace::editor::InsertReport report =
-      replace::editor::insert_row(*app.database, request);
-  if (!report.ok) {
-    // The draft row is kept so the operator can fix what the server rejected.
+  const replace::editor::CellWriteReport report =
+      replace::editor::write_row(*app.database, request);
+  if (report.outcome != replace::editor::WriteOutcome::written) {
     set_status(app, true, report.message);
     return;
   }
 
+  const std::string table = app.table.name;
+  // The grid is re-read so it shows what the server now holds, including any
+  // trigger the update fired.
+  close_row_form(app, false);
   const int selected = app.selected_table;
-  app.pending_row = -1;
   load_table(app, selected);
-  set_status(app, false, "Added a row to " + app.table.name + ": " +
+  set_status(app, false, report.message + " " + table + " re-read.");
+}
+
+/// Removes the selected row after confirmation. The probe in `delete_row` refuses
+/// a key that matches nothing or more than one row, so a stale grid cannot delete
+/// a different row than the one on screen.
+void delete_selected_row(App& app) {
+  if (!app.database) {
+    set_status(app, true, "Not connected. Press Connect first.");
+    return;
+  }
+  const int row = app.grid_selected_row;
+  if (row < 0 || static_cast<std::size_t>(row) >= app.table.rows.size()) {
+    set_status(app, true, "Select a row in the grid first.");
+    return;
+  }
+
+  replace::editor::DeleteRequest request;
+  request.spec = replace::editor::table_spec(app.table.name);
+  request.key_values = row_key_values(app, row);
+  if (request.key_values.empty()) {
+    set_status(app, true, "This table's key is not known, so a row cannot be deleted.");
+    return;
+  }
+
+  std::string description = "Delete row " + std::to_string(row + 1) + " from " +
+                            app.table.name + "?\n";
+  for (std::size_t index = 0; index < request.key_values.size(); ++index) {
+    description += "\n  " + request.spec.key_columns[index] + " = " +
+                   request.key_values[index];
+  }
+  description += "\n\nThe row is removed at once. Other rows may point at it."
+                 "\nThis writes to the live certification database.";
+  if (!confirm_write(app.window, description)) {
+    set_status(app, false, "Delete cancelled.");
+    return;
+  }
+
+  const replace::editor::DeleteReport report =
+      replace::editor::delete_row(*app.database, request);
+  if (!report.ok) {
+    set_status(app, true, report.message);
+    return;
+  }
+  close_row_form(app, false);
+  const int selected = app.selected_table;
+  load_table(app, selected);
+  set_status(app, false, report.message + " " + app.table.name + " now has " +
                              std::to_string(app.table.rows.size()) + " row(s).");
 }
 
@@ -2225,6 +2600,150 @@ void draw_db_field(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size, int in
   }
 }
 
+/// Draws the row form: every column of the row as one box, a NULL tick per box, and
+/// the save and cancel buttons. The form replaces the browser while it is open.
+void draw_row_form(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
+  const D2D1_RECT_F card = row_form_rect(size);
+  app.solid->SetColor(rgb(palette(app).card));
+  target.FillRoundedRectangle(D2D1::RoundedRect(card, 8.0F, 8.0F), app.solid.Get());
+  app.solid->SetColor(rgb(palette(app).border));
+  target.DrawRoundedRectangle(D2D1::RoundedRect(card, 8.0F, 8.0F), app.solid.Get(), 1.0F);
+
+  app.solid->SetColor(rgb(palette(app).text));
+  const std::wstring title =
+      widen_utf8((app.row_form_insert ? "Add a row to " : "Edit row of ") + app.table.name);
+  draw_text(target, title, app.fmt_title.Get(),
+            D2D1::RectF(card.left + 14.0F, card.top + 12.0F, card.right - 14.0F,
+                        card.top + 34.0F),
+            app.solid.Get());
+  app.solid->SetColor(rgb(palette(app).muted));
+  draw_text(target,
+            app.row_form_insert
+                ? L"Fill the key. Other empty boxes are left out of the INSERT, so identity "
+                  L"and default values apply."
+                : app.table.columns.empty()
+                      ? L""
+                      : L"The key columns are shown but not changed here.",
+            app.fmt_subtitle.Get(),
+            D2D1::RectF(card.left + 14.0F, card.top + 34.0F, card.right - 14.0F,
+                        card.top + 50.0F),
+            app.solid.Get());
+
+  const D2D1_RECT_F view = row_form_view_rect(size);
+  target.PushAxisAlignedClip(view, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  for (std::size_t index = 0; index < app.row_form_values.size(); ++index) {
+    const int field = static_cast<int>(index);
+    const D2D1_RECT_F box = row_form_box_rect(app, size, field);
+    if (box.bottom < view.top || box.top > view.bottom) {
+      continue;
+    }
+    const bool key = row_form_key_column(app, index);
+    const bool locked = row_form_locked_column(app, index);
+    const bool focused = app.row_form_field == field && !locked;
+    const bool hot = app.row_form_hot == field && !locked;
+    const bool failed = app.row_form_error == field;
+
+    app.solid->SetColor(rgb(palette(app).muted));
+    draw_text(target, widen_utf8(app.table.columns[index]), app.fmt_label.Get(),
+              D2D1::RectF(box.left, box.top - kLabelHeight - 3.0F,
+                          box.right - kRowFormNullWidth, box.top - 3.0F),
+              app.solid.Get());
+    if (key) {
+      app.solid->SetColor(rgb(palette(app).faint));
+      draw_text(target, L"key", app.fmt_label.Get(),
+                D2D1::RectF(box.right - kRowFormNullWidth, box.top - kLabelHeight - 3.0F,
+                            box.right, box.top - 3.0F),
+                app.solid.Get());
+    }
+
+    app.solid->SetColor(rgb(locked ? palette(app).grid_header
+                                   : hot ? palette(app).accent_soft : palette(app).card));
+    target.FillRoundedRectangle(D2D1::RoundedRect(box, 5.0F, 5.0F), app.solid.Get());
+    app.solid->SetColor(rgb(failed ? palette(app).danger
+                                   : focused || hot ? palette(app).accent
+                                                    : palette(app).border_strong));
+    target.DrawRoundedRectangle(D2D1::RoundedRect(box, 5.0F, 5.0F), app.solid.Get(), 1.0F);
+
+    const bool is_null = app.row_form_nulls[index];
+    const D2D1_RECT_F text_box =
+        D2D1::RectF(box.left + 8.0F, box.top, box.right - kRowFormNullWidth - 2.0F, box.bottom);
+    if (is_null) {
+      app.solid->SetColor(rgb(palette(app).faint));
+      draw_text(target, L"NULL", app.fmt_field.Get(), text_box, app.solid.Get());
+    } else if (app.row_form_values[index].empty()) {
+      app.solid->SetColor(rgb(palette(app).faint));
+      draw_text(target, key ? L"Required." : L"Empty.", app.fmt_subtitle.Get(), text_box,
+                app.solid.Get());
+    } else {
+      app.solid->SetColor(rgb(palette(app).text));
+      draw_text(target, widen_utf8(app.row_form_values[index]), app.fmt_field.Get(), text_box,
+                app.solid.Get());
+    }
+
+    // Caret and selection, so the form edits like every other text box in the
+    // window rather than being a set of labels.
+    if (focused) {
+      const std::wstring wide = widen_utf8(app.row_form_values[index]);
+      const std::size_t low = std::min(app.row_form_caret, app.row_form_anchor);
+      const std::size_t high = std::max(app.row_form_caret, app.row_form_anchor);
+      if (low != high) {
+        const float begin = prefix_width(app, wide, low, text_box.left);
+        const float end = prefix_width(app, wide, high, text_box.left);
+        app.solid->SetColor(rgb(palette(app).accent, 0.28F));
+        target.FillRectangle(
+            D2D1::RectF(begin, box.top + 5.0F, std::min(std::max(end, begin + 1.0F), box.right - 2.0F),
+                        box.bottom - 5.0F),
+            app.solid.Get());
+      }
+      if (app.caret_on) {
+        const float caret_x =
+            std::min(prefix_width(app, wide, std::min(app.row_form_caret, wide.size()),
+                                  text_box.left),
+                     text_box.right - 1.0F);
+        app.solid->SetColor(rgb(palette(app).accent));
+        target.FillRectangle(
+            D2D1::RectF(caret_x, box.top + 6.0F, caret_x + 1.0F, box.bottom - 6.0F),
+            app.solid.Get());
+      }
+    }
+
+    // The NULL tick. Drawn as a small box and a tick mark, because the window has
+    // no child controls to host a real checkbox.
+    const D2D1_RECT_F tick = row_form_null_rect(app, size, field);
+    const bool tick_hot = app.row_form_null_hot == field;
+    const float tick_box = 13.0F;
+    const D2D1_RECT_F square =
+        D2D1::RectF(tick.left, box.top + (kBoxHeight - tick_box) / 2.0F,
+                    tick.left + tick_box, box.top + (kBoxHeight + tick_box) / 2.0F);
+    app.solid->SetColor(rgb(tick_hot ? palette(app).accent_soft : palette(app).card));
+    target.FillRectangle(square, app.solid.Get());
+    app.solid->SetColor(rgb(is_null ? palette(app).accent : palette(app).border_strong));
+    target.DrawRectangle(square, app.solid.Get(), 1.0F);
+    if (is_null) {
+      app.solid->SetColor(rgb(palette(app).accent));
+      target.DrawLine(D2D1::Point2F(square.left + 3.0F, square.top + 7.0F),
+                      D2D1::Point2F(square.left + 6.0F, square.bottom - 4.0F),
+                      app.solid.Get(), 1.6F);
+      target.DrawLine(D2D1::Point2F(square.left + 6.0F, square.bottom - 4.0F),
+                      D2D1::Point2F(square.right - 3.0F, square.top + 4.0F),
+                      app.solid.Get(), 1.6F);
+    }
+    app.solid->SetColor(rgb(palette(app).muted));
+    draw_text(target, L"NULL", app.fmt_subtitle.Get(),
+              D2D1::RectF(square.right + 4.0F, box.top, tick.right, box.bottom),
+              app.solid.Get());
+  }
+  target.PopAxisAlignedClip();
+
+  draw_scrollbar(app, target, row_form_scrollbar_rect(size), app.row_form_scroll,
+                 row_form_scroll_limit(app, size), false);
+  draw_button(app, target, row_form_cancel_rect(size), L"Cancel", false, app.row_form_cancel_hot,
+              true);
+  draw_button(app, target, row_form_save_rect(size),
+              app.row_form_insert ? L"Insert row" : L"Save row", true, app.row_form_save_hot,
+              true);
+}
+
 void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   // The connection inputs at the top, the database browser in the middle, and the
   // shard-maintenance sub-section at the bottom. The two input blocks look alike,
@@ -2256,6 +2775,13 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
                 maintenance_button_label(index), false, app.maint_hot == index, app.connected);
   }
 
+  // The row form is the page's task while it is open, so it replaces the browser
+  // entirely: nothing behind it takes a click, and the fields get the full width.
+  if (app.row_form_open) {
+    draw_row_form(app, target, size);
+    return;
+  }
+
   // The note under the title already says why the button is inert, so the block
   // does not draw a second hint over the table list.
   const D2D1_RECT_F list = table_list_rect(size);
@@ -2269,11 +2795,13 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
             D2D1::RectF(list.left + 14.0F, list.top + 12.0F, list.right - 14.0F,
                         list.top + 30.0F),
             app.solid.Get());
-  // `Add row` while the table is loaded and nothing is pending, `Insert row` once
-  // a new row exists. Empty cells of that row are left out of the INSERT.
-  draw_button(app, target, insert_button_rect(size),
-              app.pending_row >= 0 ? L"Insert row" : L"Add row", false, app.insert_hot,
-              app.connected && !app.table.columns.empty());
+  // `Add row` opens the form on a blank row; `Edit row` and `Delete row` act on the
+  // row the operator last clicked. They replace the old header button that turned
+  // itself into `Insert row`, because the form now owns the whole insert.
+  for (int index = 0; index < kRowActionCount; ++index) {
+    draw_button(app, target, row_action_rect(size, index), row_action_label(index), false,
+                app.row_action_hot == index, row_action_enabled(app, index));
+  }
 
   const std::vector<std::string> tables = replace::editor::certification_tables();
   const D2D1_RECT_F rows_view = table_rows_view_rect(size);
@@ -2366,9 +2894,15 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
       break;
     }
     const bool editing_row = app.grid_row == static_cast<int>(index);
-    const bool pending = app.pending_row == static_cast<int>(index);
-    if (editing_row || pending) {
+    const bool selected_row = app.grid_selected_row == static_cast<int>(index);
+    if (editing_row) {
       app.solid->SetColor(rgb(palette(app).accent_soft));
+      target.FillRectangle(D2D1::RectF(area.left, y, area.right, y + kGridRowHeight),
+                           app.solid.Get());
+    } else if (selected_row) {
+      // The row `Edit row` and `Delete row` act on. Painted on any band, so a
+      // striped row still shows the selection clearly.
+      app.solid->SetColor(rgb(palette(app).accent, 0.14F));
       target.FillRectangle(D2D1::RectF(area.left, y, area.right, y + kGridRowHeight),
                            app.solid.Get());
     } else if (index % 2 == 1) {
@@ -2421,19 +2955,10 @@ void draw_database(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
         }
       } else {
         const std::string& value = app.table.rows[index][column];
-        if (pending && value.empty()) {
-          // An empty cell of the new row is left out of the INSERT, so it is
-          // shown as such rather than as an empty string.
-          app.solid->SetColor(rgb(palette(app).faint));
-          draw_text(target, L"omit", app.fmt_grid.Get(),
-                    D2D1::RectF(cell.left + 4.0F, cell.top, cell.right, cell.bottom),
-                    app.solid.Get());
-        } else {
-          app.solid->SetColor(value == "NULL" ? rgb(palette(app).faint) : rgb(palette(app).text));
-          draw_text(target, widen_utf8(value), app.fmt_grid.Get(),
-                    D2D1::RectF(cell.left + 4.0F, cell.top, cell.right, cell.bottom),
-                    app.solid.Get());
-        }
+        app.solid->SetColor(value == "NULL" ? rgb(palette(app).faint) : rgb(palette(app).text));
+        draw_text(target, widen_utf8(value), app.fmt_grid.Get(),
+                  D2D1::RectF(cell.left + 4.0F, cell.top, cell.right, cell.bottom),
+                  app.solid.Get());
       }
     }
     y += kGridRowHeight;
@@ -2589,6 +3114,13 @@ void replace_db_selection(App& app, const std::wstring& insert) {
   return Selection{low, high};
 }
 
+/// Selection of the open row form's field, mirroring `selection_of`.
+[[nodiscard]] Selection row_form_selection_of(const App& app) {
+  const std::size_t low = std::min(app.row_form_caret, app.row_form_anchor);
+  const std::size_t high = std::max(app.row_form_caret, app.row_form_anchor);
+  return Selection{low, high};
+}
+
 /// Puts the cell draft's caret at `position` and collapses its selection.
 void place_grid_caret(App& app, std::size_t position) {
   app.grid_caret = std::min(position, app.grid_edit.size());
@@ -2618,6 +3150,51 @@ void replace_grid_selection(App& app, const std::wstring& insert) {
   }
   const std::size_t end = std::min(selection.end, app.grid_edit.size());
   return app.grid_edit.substr(selection.begin, end - selection.begin);
+}
+
+/// The row form's selected text, for Ctrl+C. The caret and anchor are in UTF-16
+/// units, so the value is widened before it is sliced.
+[[nodiscard]] std::wstring row_form_selected_text(const App& app) {
+  if (app.row_form_field < 0 ||
+      static_cast<std::size_t>(app.row_form_field) >= app.row_form_values.size()) {
+    return {};
+  }
+  const std::wstring text =
+      widen_utf8(app.row_form_values[static_cast<std::size_t>(app.row_form_field)]);
+  const Selection selection = row_form_selection_of(app);
+  if (selection.empty() || selection.begin >= text.size()) {
+    return {};
+  }
+  const std::size_t end = std::min(selection.end, text.size());
+  return text.substr(selection.begin, end - selection.begin);
+}
+
+/// Puts the row form's caret at `position` and collapses the selection there.
+void place_row_form_caret(App& app, std::size_t position) {
+  std::size_t length = 0;
+  if (app.row_form_field >= 0 &&
+      static_cast<std::size_t>(app.row_form_field) < app.row_form_values.size()) {
+    length = widen_utf8(app.row_form_values[static_cast<std::size_t>(app.row_form_field)]).size();
+  }
+  app.row_form_caret = std::min(position, length);
+  app.row_form_anchor = app.row_form_caret;
+}
+
+/// Replaces the row form's selection with `insert`, so typing and pasting
+/// overwrite what is selected instead of appending to it.
+void replace_row_form_selection(App& app, const std::wstring& insert) {
+  if (app.row_form_field < 0 ||
+      static_cast<std::size_t>(app.row_form_field) >= app.row_form_values.size()) {
+    return;
+  }
+  const auto field = static_cast<std::size_t>(app.row_form_field);
+  std::wstring text = widen_utf8(app.row_form_values[field]);
+  const Selection selection = row_form_selection_of(app);
+  const std::size_t begin = std::min(selection.begin, text.size());
+  const std::size_t end = std::min(selection.end, text.size());
+  text.replace(begin, end - begin, insert);
+  app.row_form_values[field] = narrow_utf8(text);
+  place_row_form_caret(app, begin + insert.size());
 }
 
 /// Puts the caret at `position` and collapses the selection there.
@@ -2926,6 +3503,59 @@ void toggle_theme(App& app) {
       InvalidateRect(app.window, nullptr, FALSE);
       return true;
     }
+    // The row form is modal over everything below the connection inputs, so it is
+    // tested before the maintenance buttons, the scroll bars, the table list and
+    // the grid: none of those are visible while it is open, and none may take a
+    // click that was meant for a form box.
+    if (app.row_form_open) {
+      if (inside(cursor, row_form_save_rect(size))) {
+        save_row_form(app);
+        InvalidateRect(app.window, nullptr, FALSE);
+        return true;
+      }
+      if (inside(cursor, row_form_cancel_rect(size))) {
+        close_row_form(app, true);
+        InvalidateRect(app.window, nullptr, FALSE);
+        return true;
+      }
+      if (inside(cursor, row_form_scrollbar_rect(size))) {
+        app.row_form_drag = true;
+        app.row_form_scroll = scrollbar_offset_for_pointer(
+            row_form_scrollbar_rect(size), cursor.y, row_form_scroll_limit(app, size));
+        SetCapture(app.window);
+        InvalidateRect(app.window, nullptr, FALSE);
+        return true;
+      }
+      const int field = row_form_field_at(app, size, cursor);
+      if (field >= 0) {
+        // A NULL box takes the press before the field does, so a click that lands
+        // on the tick clears the value instead of placing a caret in it.
+        if (inside(cursor, row_form_null_rect(app, size, field))) {
+          app.row_form_nulls[static_cast<std::size_t>(field)] =
+              !app.row_form_nulls[static_cast<std::size_t>(field)];
+          InvalidateRect(app.window, nullptr, FALSE);
+          return true;
+        }
+        if (row_form_locked_column(app, static_cast<std::size_t>(field))) {
+          set_status(app, false, "A key column is not changed here: delete the row and add "
+                                 "a new one instead.");
+          app.row_form_field = -1;
+          InvalidateRect(app.window, nullptr, FALSE);
+          return true;
+        }
+        app.row_form_field = field;
+        app.row_form_caret =
+            caret_for_text(app, widen_utf8(app.row_form_values[static_cast<std::size_t>(field)]),
+                           app.fmt_field.Get(), 8.0F, row_form_box_rect(app, size, field),
+                           cursor.x);
+        app.row_form_anchor = app.row_form_caret;
+        app.selecting = true;
+        SetCapture(app.window);
+        InvalidateRect(app.window, nullptr, FALSE);
+        return true;
+      }
+      return true;
+    }
     // A press that does not land on one of the connection inputs takes focus away
     // from them, so their caret is disarmed here rather than only in the
     // not-yet-connected branch below. Otherwise a stale `db_field` stayed set while
@@ -2993,11 +3623,30 @@ void toggle_theme(App& app) {
       InvalidateRect(app.window, nullptr, FALSE);
       return true;
     }
-    if (inside(cursor, insert_button_rect(size))) {
-      if (app.pending_row >= 0) {
-        insert_pending_row(app);
-      } else {
-        add_pending_row(app);
+    // While the row form is open it owns the browser: nothing behind it takes a
+    // click, so a stray press cannot load a table under the box being typed in.
+    // The three row buttons sit in the band under the table list, so they are
+    // tested before the list rows: their rectangles overlap the list's bottom.
+    for (int index = 0; index < kRowActionCount; ++index) {
+      if (!inside(cursor, row_action_rect(size, index))) {
+        continue;
+      }
+      if (!row_action_enabled(app, index)) {
+        set_status(app, true, index == 0 ? "Choose a table with a known key first."
+                                         : "Select a row in the grid first.");
+        InvalidateRect(app.window, nullptr, FALSE);
+        return true;
+      }
+      switch (index) {
+        case 0:
+          open_row_form_insert(app);
+          break;
+        case 1:
+          open_row_form_edit(app, app.grid_selected_row);
+          break;
+        default:
+          delete_selected_row(app);
+          break;
       }
       InvalidateRect(app.window, nullptr, FALSE);
       return true;
@@ -3017,6 +3666,9 @@ void toggle_theme(App& app) {
     int row = -1;
     int column = -1;
     if (cell_at(app, size, cursor, row, column)) {
+      // The pressed row is what `Edit row` and `Delete row` act on, so it is
+      // recorded even when the cell itself is a read-only key.
+      app.grid_selected_row = row;
       if (app.grid_row >= 0 && (app.grid_row != row || app.grid_column != column)) {
         commit_cell_edit(app);
       }
@@ -3156,7 +3808,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     case WM_TIMER:
       if (app != nullptr && wparam == kCaretTimer) {
         app->caret_on = !app->caret_on;
-        if (app->focused != Field::count || app->db_field >= 0 || app->grid_row >= 0) {
+        if (app->focused != Field::count || app->db_field >= 0 || app->grid_row >= 0 ||
+            app->row_form_open) {
           InvalidateRect(window, nullptr, FALSE);
         }
       }
@@ -3185,6 +3838,46 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         // Ctrl+key arrives as a control character; routing it here would insert
         // garbage, so those are handled in WM_KEYDOWN instead.
         if (wparam < 0x20 && wparam != L'\t' && wparam != L'\b') {
+          return 0;
+        }
+        // The row form takes text before the grid does: it is modal, so a cell
+        // draft cannot be open underneath it.
+        if (app->row_form_open) {
+          if (app->row_form_field < 0 ||
+              static_cast<std::size_t>(app->row_form_field) >= app->row_form_values.size()) {
+            return 0;
+          }
+          const auto field = static_cast<std::size_t>(app->row_form_field);
+          // A locked box takes no text: it is shown so it can be read and copied,
+          // and writing it would move the row out from under everything that
+          // points at it.
+          if (row_form_locked_column(*app, field)) {
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          }
+          std::wstring wide = widen_utf8(app->row_form_values[field]);
+          if (wparam == L'\b') {
+            const std::size_t low = std::min(app->row_form_caret, app->row_form_anchor);
+            const std::size_t high = std::max(app->row_form_caret, app->row_form_anchor);
+            if (low != high) {
+              wide.erase(low, std::min(high, wide.size()) - low);
+              place_row_form_caret(*app, low);
+            } else if (app->row_form_caret > 0 && app->row_form_caret <= wide.size()) {
+              wide.erase(app->row_form_caret - 1, 1);
+              place_row_form_caret(*app, app->row_form_caret - 1);
+            }
+          } else if (wparam >= 0x20 && wparam != 0x7F) {
+            const std::size_t low = std::min(app->row_form_caret, app->row_form_anchor);
+            const std::size_t high = std::max(app->row_form_caret, app->row_form_anchor);
+            wide.replace(low, std::min(high, wide.size()) - low,
+                         std::wstring(1, static_cast<wchar_t>(wparam)));
+            app->row_form_values[field] = narrow_utf8(wide);
+            place_row_form_caret(*app, low + 1);
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          }
+          app->row_form_values[field] = narrow_utf8(wide);
+          InvalidateRect(window, nullptr, FALSE);
           return 0;
         }
         if (app->grid_row >= 0) {
@@ -3267,6 +3960,28 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           // and `db_field` is only cleared when a press lands outside the inputs,
           // which a click on a grid cell does not do. Testing `db_field` first sent
           // every paste into an Agent count box that still looked unfocused.
+          if (app->row_form_open) {
+            if (app->row_form_field >= 0 &&
+                static_cast<std::size_t>(app->row_form_field) < app->row_form_values.size()) {
+              if (wparam == 'A') {
+                app->row_form_anchor = 0;
+                app->row_form_caret =
+                    widen_utf8(app->row_form_values[static_cast<std::size_t>(
+                        app->row_form_field)]).size();
+              } else if (wparam == 'C') {
+                static_cast<void>(
+                    copy_to_clipboard(window, row_form_selected_text(*app)));
+              } else if (!row_form_locked_column(
+                             *app, static_cast<std::size_t>(app->row_form_field))) {
+                if (const std::wstring clipboard = paste_from_clipboard(window);
+                    !clipboard.empty()) {
+                  replace_row_form_selection(*app, clipboard);
+                }
+              }
+            }
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          }
           if (app->grid_row >= 0) {
             if (wparam == 'A') {
               select_all_grid(*app);
@@ -3306,6 +4021,99 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             InvalidateRect(window, nullptr, FALSE);
             return 0;
           }
+        }
+        if (app->row_form_open) {
+          if (app->row_form_field >= 0 &&
+              static_cast<std::size_t>(app->row_form_field) < app->row_form_values.size()) {
+            const std::size_t length =
+                widen_utf8(app->row_form_values[static_cast<std::size_t>(app->row_form_field)])
+                    .size();
+            switch (wparam) {
+              case VK_ESCAPE:
+                close_row_form(*app, true);
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+              case VK_RETURN:
+                save_row_form(*app);
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+              case VK_LEFT:
+                if (shift) {
+                  if (app->row_form_caret > 0) {
+                    --app->row_form_caret;
+                  }
+                } else {
+                  const Selection selection = row_form_selection_of(*app);
+                  place_row_form_caret(
+                      *app, selection.empty()
+                                ? (app->row_form_caret > 0 ? app->row_form_caret - 1 : 0)
+                                : selection.begin);
+                }
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+              case VK_RIGHT:
+                if (shift) {
+                  app->row_form_caret = std::min(app->row_form_caret + 1, length);
+                } else {
+                  const Selection selection = row_form_selection_of(*app);
+                  place_row_form_caret(
+                      *app, selection.empty() ? app->row_form_caret + 1 : selection.end);
+                }
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+              case VK_HOME:
+                if (shift) {
+                  app->row_form_caret = 0;
+                } else {
+                  place_row_form_caret(*app, 0);
+                }
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+              case VK_END:
+                if (shift) {
+                  app->row_form_caret = length;
+                } else {
+                  place_row_form_caret(*app, length);
+                }
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+              case VK_DELETE:
+                if (!row_form_locked_column(*app,
+                                            static_cast<std::size_t>(app->row_form_field))) {
+                  if (!row_form_selection_of(*app).empty()) {
+                    replace_row_form_selection(*app, {});
+                  } else if (app->row_form_caret < length) {
+                    std::wstring wide = widen_utf8(
+                        app->row_form_values[static_cast<std::size_t>(app->row_form_field)]);
+                    wide.erase(app->row_form_caret, 1);
+                    app->row_form_values[static_cast<std::size_t>(app->row_form_field)] =
+                        narrow_utf8(wide);
+                    place_row_form_caret(*app, app->row_form_caret);
+                  }
+                }
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+              case VK_TAB: {
+                // Tab walks the boxes, a key column included so it can be read and
+                // copied, and wraps at both ends of the list.
+                const int count = static_cast<int>(app->row_form_values.size());
+                const int next = shift ? (app->row_form_field + count - 1) % count
+                                       : (app->row_form_field + 1) % count;
+                app->row_form_field = next;
+                app->row_form_caret = 0;
+                app->row_form_anchor = 0;
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+              }
+              default:
+                break;
+            }
+            if (control) {
+              return 0;
+            }
+          }
+          InvalidateRect(window, nullptr, FALSE);
+          return 0;
         }
         if (app->grid_row >= 0) {
           switch (wparam) {
@@ -3457,14 +4265,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           InvalidateRect(window, nullptr, FALSE);
           return 0;
         }
-        // Escape with no cell open throws away the row being added, which is the
-        // only way out of it apart from choosing another table.
-        if (app->page == Page::database && app->pending_row >= 0 && app->db_field < 0 &&
-            wparam == VK_ESCAPE) {
-          discard_pending_row(*app);
-          InvalidateRect(window, nullptr, FALSE);
-          return 0;
-        }
         switch (wparam) {
           case VK_ESCAPE:
             app->focused = Field::count;
@@ -3551,6 +4351,15 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           const D2D1_SIZE_F size = client_size(*app);
           const float step = static_cast<float>(delta) / 120.0F * 48.0F;
           const bool shift = (GET_KEYSTATE_WPARAM(wparam) & MK_SHIFT) != 0;
+          // A wheel over the open row form scrolls its field list, which is the
+          // only thing on the page that can move while it is up.
+          if (app->row_form_open) {
+            app->row_form_scroll =
+                std::clamp(app->row_form_scroll - step, 0.0F,
+                           row_form_scroll_limit(*app, size));
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+          }
           // The pointer picks which of the two scrollable bands moves: the table
           // list on the left, or the grid on the right. Shift turns the wheel into
           // the grid's horizontal scroll, the same axis the bottom bar moves.
@@ -3590,7 +4399,15 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         const D2D1_SIZE_F size = client_size(*app);
 
         // A scroll-bar drag owns the pointer until release: the thumb follows it
-        // even past the track, which is how a native bar behaves.
+        // even past the track, which is how a native bar behaves. The row form's
+        // own bar behaves the same way, and it is checked first because the form
+        // covers the browser while it is open.
+        if (app->row_form_open && app->row_form_drag) {
+          app->row_form_scroll = scrollbar_offset_for_pointer(
+              row_form_scrollbar_rect(size), cursor.y, row_form_scroll_limit(*app, size));
+          InvalidateRect(window, nullptr, FALSE);
+          return 0;
+        }
         if (app->page == Page::database && (app->table_drag || app->grid_drag || app->grid_hdrag)) {
           if (app->table_drag) {
             app->table_vscroll = scrollbar_offset_for_pointer(
@@ -3651,6 +4468,16 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                        app->grid_edit.size());
           InvalidateRect(window, nullptr, FALSE);
         }
+        // The row form selects by dragging in a box the same way a cell does.
+        if (app->selecting && app->row_form_open && app->row_form_field >= 0 &&
+            static_cast<std::size_t>(app->row_form_field) < app->row_form_values.size()) {
+          app->row_form_caret = caret_for_text(
+              *app, widen_utf8(app->row_form_values[static_cast<std::size_t>(
+                        app->row_form_field)]),
+              app->fmt_field.Get(), 8.0F, row_form_box_rect(*app, size, app->row_form_field),
+              cursor.x);
+          InvalidateRect(window, nullptr, FALSE);
+        }
 
         Field field = Field::count;
         if (app->page == Page::configuration && !field_at(*app, size, cursor, field)) {
@@ -3682,8 +4509,26 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             }
           }
         }
-        const bool insert =
-            app->page == Page::database && inside(cursor, insert_button_rect(size));
+        int row_action = -1;
+        if (app->page == Page::database && !app->row_form_open) {
+          for (int index = 0; index < kRowActionCount; ++index) {
+            if (inside(cursor, row_action_rect(size, index))) {
+              row_action = index;
+            }
+          }
+        }
+        int form_field = -1;
+        int form_null = -1;
+        bool form_save = false;
+        bool form_cancel = false;
+        if (app->page == Page::database && app->row_form_open) {
+          form_field = row_form_field_at(*app, size, cursor);
+          if (form_field >= 0 && inside(cursor, row_form_null_rect(*app, size, form_field))) {
+            form_null = form_field;
+          }
+          form_save = inside(cursor, row_form_save_rect(size));
+          form_cancel = inside(cursor, row_form_cancel_rect(size));
+        }
 
         const HeaderButtons buttons = header_buttons(size, app->page == Page::configuration);
         const bool save = inside(cursor, buttons.primary);
@@ -3695,7 +4540,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         if (field != app->hot_field || nav != app->hot_nav || table != app->hot_table ||
             save != app->save_hot || secondary != app->reload_hot ||
             server != app->server_hot || theme != app->theme_hot ||
-            insert != app->insert_hot ||
+            row_action != app->row_action_hot ||
+            form_field != app->row_form_hot || form_null != app->row_form_null_hot ||
+            form_save != app->row_form_save_hot || form_cancel != app->row_form_cancel_hot ||
             maintenance != app->maint_hot || db_hot != app->hot_db_field) {
           app->hot_field = field;
           app->hot_nav = nav;
@@ -3706,7 +4553,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           app->connect_hot = save;
           app->server_hot = server;
           app->theme_hot = theme;
-          app->insert_hot = insert;
+          app->row_action_hot = row_action;
+          app->row_form_hot = form_field;
+          app->row_form_null_hot = form_null;
+          app->row_form_save_hot = form_save;
+          app->row_form_cancel_hot = form_cancel;
           app->maint_hot = maintenance;
           InvalidateRect(window, nullptr, FALSE);
         }
@@ -3737,7 +4588,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         app->connect_hot = false;
         app->server_hot = false;
         app->theme_hot = false;
-        app->insert_hot = false;
+        app->row_action_hot = -1;
+        app->row_form_hot = -1;
+        app->row_form_null_hot = -1;
+        app->row_form_save_hot = false;
+        app->row_form_cancel_hot = false;
         app->maint_hot = -1;
         InvalidateRect(window, nullptr, FALSE);
       }
@@ -3748,10 +4603,20 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       if (app != nullptr && LOWORD(lparam) == HTCLIENT) {
         const D2D1_SIZE_F size = client_size(*app);
         Field field = Field::count;
+        // A locked key box takes no text, so it must not offer the I-beam: the
+        // pointer would promise an edit the press then refuses.
+        const int form_field =
+            app->page == Page::database && app->row_form_open
+                ? row_form_field_at(*app, size, app->last_cursor)
+                : -1;
+        const bool over_form =
+            form_field >= 0 &&
+            !row_form_locked_column(*app, static_cast<std::size_t>(form_field));
         const bool over_text =
-            app->page == Page::configuration
-                ? field_at(*app, size, app->last_cursor, field)
-                : (app->page == Page::database && db_field_at(size, app->last_cursor) >= 0);
+            over_form ||
+            (app->page == Page::configuration
+                 ? field_at(*app, size, app->last_cursor, field)
+                 : (app->page == Page::database && db_field_at(size, app->last_cursor) >= 0));
         SetCursor(LoadCursorW(nullptr, over_text ? IDC_IBEAM : IDC_ARROW));
         return TRUE;
       }
@@ -3805,12 +4670,13 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     }
     case WM_LBUTTONUP:
       if (app != nullptr) {
-        const bool was_dragging =
-            app->selecting || app->table_drag || app->grid_drag || app->grid_hdrag;
+        const bool was_dragging = app->selecting || app->table_drag || app->grid_drag ||
+                                  app->grid_hdrag || app->row_form_drag;
         app->selecting = false;
         app->table_drag = false;
         app->grid_drag = false;
         app->grid_hdrag = false;
+        app->row_form_drag = false;
         if (was_dragging && GetCapture() == window) {
           ReleaseCapture();
         }
@@ -3827,6 +4693,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         app->table_drag = false;
         app->grid_drag = false;
         app->grid_hdrag = false;
+        app->row_form_drag = false;
       }
       return 0;
     default:
