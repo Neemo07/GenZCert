@@ -4,6 +4,7 @@
 #include "fixtures.hpp"
 #include "test_framework.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -164,6 +165,68 @@ class FakeShardStore final : public IShardStore {
   data.cords.push_back(other_cord);
 
   return data;
+}
+
+TEST_CASE("A body with Service = 0 is dropped with its cords before anything reads it") {
+  // `SRO_CERTIFICATION` preallocates one row per agent slot and sets `Service` on
+  // the enabled ones. A slot that is off is not a server: it must not appear in the
+  // acknowledge a client reads, in a lookup, or on the map (PRD D-45).
+  CertificationData data = make_graph();
+  models::ServerBody spare;
+  spare.id = 0x12;
+  spare.division_id = 1;
+  spare.farm_id = 1;
+  spare.shard_id = 1;
+  spare.machine_id = 0x10;
+  spare.module_id = 2;
+  spare.certifier_id = 0x20;
+  spare.service = false;
+  data.bodies.push_back(spare);
+
+  models::ServerCord spare_cord;
+  spare_cord.id = 0x102;
+  spare_cord.child_id = 0x12;
+  spare_cord.parent_id = 0x20;
+  data.cords.push_back(spare_cord);
+
+  const CertificationManager manager(std::move(data));
+
+  CHECK_EQ(std::size_t{3}, manager.bodies().size());
+  CHECK(std::none_of(manager.bodies().begin(), manager.bodies().end(),
+                     [](const models::ServerBody& body) { return body.id == 0x12; }));
+  // The cord went with the body: no edge may point at a body nobody was told about.
+  CHECK_EQ(std::size_t{2}, manager.cords().size());
+  CHECK(std::none_of(manager.cords().begin(), manager.cords().end(),
+                     [](const models::ServerCord& cord) { return cord.id == 0x102; }));
+
+  // A body the database keeps in service is untouched.
+  CHECK(std::any_of(manager.bodies().begin(), manager.bodies().end(),
+                    [](const models::ServerBody& body) { return body.id == 0x10; }));
+}
+
+TEST_CASE("Acknowledge lists skip the bodies the database has out of service") {
+  CertificationData data = make_graph();
+  models::ServerBody spare;
+  spare.id = 0x12;
+  spare.module_id = 2;
+  spare.certifier_id = 0x20;
+  spare.service = false;
+  data.bodies.push_back(spare);
+
+  const CertificationManager manager(std::move(data));
+
+  // The acknowledge is the byte list a peer reads, so the dropped slot must not be
+  // in the bytes either. The list is written from `data_.bodies`, and the count
+  // byte before each record is written per entry, so one fewer body means the
+  // spare's record is not present at all: compare the two answer sizes.
+  Packet with_spare(0xA003, false, true);
+  manager.write_acknowledge(with_spare);
+
+  Packet without_spare(0xA003, false, true);
+  CertificationManager plain(make_graph());
+  plain.write_acknowledge(without_spare);
+
+  CHECK_EQ(without_spare.bytes().size(), with_spare.bytes().size());
 }
 
 TEST_CASE("Graph resolves the certification module, body, machine and cords") {

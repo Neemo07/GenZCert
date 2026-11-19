@@ -177,10 +177,11 @@ build\msvc-debug\Debug\GenZCert.exe
 - One node per `ServerBody` row, drawn as a monitor glyph labelled
   `<body id>-<module name>` and joined to its certifier by a dotted right-angle
   link. `SR_Client`, `ServiceManager`, `JmxMsgSvr`, `JmxMessenger`, and `SMC` are
-  hidden, and so is any body whose `Service` column is 0, so the map shows the
-  agents the database reports as serving (PRD D-25). `_ServerCord` is start order
-  only and is not drawn. Missing certifiers and cycles are drawn at depth 0 instead
-  of being dropped.
+  hidden. A row with `Service = 0` is an empty slot the schema preallocates, not a
+  server: it is dropped when the graph loads, so it is absent from the map, from
+  the handlers, and from the acknowledge a client receives (PRD D-25, D-45).
+  `_ServerCord` is start order only and is not drawn. Missing certifiers and cycles
+  are drawn at depth 0 instead of being dropped.
 - The window opens on the live topology; if startup fails the demo map stays and
   the log panel shows the reason.
 - Layout: tab strip (`Application`, `Server`, `Setting`,

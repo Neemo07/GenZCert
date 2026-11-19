@@ -51,6 +51,7 @@ CertificationManager::CertificationManager(CertificationData data,
     : data_(std::move(data)),
       shard_store_(std::move(shard_store)),
       module_name_(module_name) {
+  drop_bodies_out_of_service();
   validate_lists();
   apply_runtime_relations();
   resolve_certification(module_name);
@@ -128,6 +129,44 @@ void CertificationManager::resolve_certification(std::string_view module_name) {
                                          return body.id == body_id;
                                        });
   certification_body_->state = models::ServerBodyState::blue;
+}
+
+void CertificationManager::drop_bodies_out_of_service() {
+  // `SRO_CERTIFICATION` preallocates one `ServerBody` row per agent and game
+  // server a shard can run and marks the enabled ones with `Service = 1`, which
+  // is what `_UpdateAgentCount` switches. A row with `Service = 0` is an empty
+  // slot, not a server: the graph drops it here, before any relation is derived,
+  // so it cannot appear in the acknowledge a client reads, in a lookup, or on the
+  // map. Dropping it in one place keeps those three views from disagreeing.
+  const std::size_t before = data_.bodies.size();
+  data_.bodies.erase(std::remove_if(data_.bodies.begin(), data_.bodies.end(),
+                                    [](const models::ServerBody& body) {
+                                      return !body.service;
+                                    }),
+                     data_.bodies.end());
+  if (data_.bodies.size() == before) {
+    return;
+  }
+
+  // A cord is an edge between two bodies, so one that names a dropped slot has no
+  // meaning any more: keeping it would point the tree at a body the clients were
+  // never told about.
+  data_.cords.erase(
+      std::remove_if(data_.cords.begin(), data_.cords.end(),
+                     [this](const models::ServerCord& cord) {
+                       const auto names_unknown_body = [this](std::uint16_t body_id) {
+                         return std::none_of(data_.bodies.begin(), data_.bodies.end(),
+                                             [body_id](const models::ServerBody& body) {
+                                               return body.id == body_id;
+                                             });
+                       };
+                       return names_unknown_body(cord.child_id) ||
+                              names_unknown_body(cord.parent_id);
+                     }),
+      data_.cords.end());
+
+  certification_logger().info("dropped " + std::to_string(before - data_.bodies.size()) +
+                              " ServerBody row(s) with Service = 0");
 }
 
 void CertificationManager::validate_lists() const {

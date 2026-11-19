@@ -153,6 +153,9 @@ class CertificationManager final {
   void reload(CertificationData data);
 
  private:
+  /// Removes every `ServerBody` row with `Service = 0` and the cords that named
+  /// one, so a preallocated slot is not part of the graph (PRD D-45).
+  void drop_bodies_out_of_service();
   void validate_lists() const;
   void apply_runtime_relations();
   void resolve_certification(std::string_view module_name);

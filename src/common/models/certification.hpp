@@ -151,9 +151,9 @@ struct ServerBody final {
   std::array<std::uint8_t, 20> unknown{};
 
   /// `ServerBody.Service`: whether this body is in service. Not part of the wire
-  /// struct, so it does not change `to_bytes`; the dashboard reads it to draw only
-  /// the bodies the database marks as serving (the `_UpdateAgentCount` procedure
-  /// switches exactly this column).
+  /// struct, so it does not change `to_bytes`. The loader only loads rows the
+  /// database marks as serving, so a spare slot the schema preallocates is never
+  /// in the graph, in the acknowledge, or on the map (PRD D-45).
   bool service = true;
 
   [[nodiscard]] std::vector<std::uint8_t> to_bytes() const;

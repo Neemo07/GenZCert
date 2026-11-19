@@ -82,10 +82,11 @@ ClusterSnapshot snapshot_from_graph(const replace::common::CertificationManager&
     }
 
     if (!body.service) {
-      // The schema preallocates rows for every agent a shard can start and
-      // switches `Service` on the ones that are up, which is what
-      // `_UpdateAgentCount` changes. Those spare rows are not part of the drawn
-      // cluster, though they stay in the manager and on the wire (PRD D-25).
+      // The loader drops `Service = 0` rows, so this only catches a graph built by
+      // a test or by hand. It stays because a spare row must never be drawn even
+      // then: the schema preallocates one row per agent slot and switches `Service`
+      // on the ones an operator enabled, which is what `_UpdateAgentCount` changes
+      // (PRD D-25, D-45).
       continue;
     }
 

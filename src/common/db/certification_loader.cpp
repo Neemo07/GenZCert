@@ -164,8 +164,9 @@ CertificationData load_certification_data(OdbcConnection& connection) {
       body.module_type = read_u8(*rows, 6);
       body.certifier_id = read_u16(*rows, 7);
       body.bind_port = read_u16(*rows, 8);
-      // `Service` marks the bodies that are in service; the dashboard draws only
-      // those, which is what the `_UpdateAgentCount` procedure switches.
+      // `Service` marks the bodies that are in service; the manager drops the ones
+      // it is not set on, so a preallocated slot never reaches the acknowledge, the
+      // handlers, or the map (PRD D-45).
       body.service = read_u8(*rows, 9) != 0;
       // `State` is runtime-only and not selected; it keeps its default.
       data.bodies.push_back(std::move(body));
