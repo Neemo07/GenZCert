@@ -56,6 +56,13 @@ constexpr UINT_PTR kClockTimer = 1;
 constexpr UINT_PTR kStartAllTimer = 2;
 /// Gap between two `Start all` launches, in milliseconds.
 constexpr UINT kStartAllDelayMs = 3000;
+/// Backstop lifetime of a map banner, longer than a reload should take. The banner
+/// is normally cleared by the task finishing or by its own explicit timeout.
+constexpr ULONGLONG kNoticeTimeoutMs = 30000;
+/// Shortest time a banner stays up. A reload against a small database finishes in
+/// well under a second, and a message that flashes once and is gone is not a
+/// message: the operator would never read it.
+constexpr ULONGLONG kNoticeMinimumMs = 1200;
 
 /// The window that owns the log sink, or nullptr. Guarded by `log_mutex` so a
 /// logging thread can hand off a line while the window is being destroyed.
@@ -206,6 +213,19 @@ struct App final {
   /// GetTickCount64 at window creation, for the uptime row.
   ULONGLONG started_tick = 0;
 
+  /// One-line banner over the map, for an instruction that matters only while a
+  /// task runs: `Reload` and `Start all` both take seconds, and the status line at
+  /// the bottom of the window is easy to miss. Empty draws nothing.
+  std::wstring notice;
+  /// GetTickCount64 when `notice` stops being useful. A task that never answers
+  /// must not leave the banner on screen, so the clock tick clears it.
+  ULONGLONG notice_deadline = 0;
+  /// GetTickCount64 before which `notice` must not be cleared, so a task that
+  /// finishes instantly still leaves a readable message.
+  ULONGLONG notice_hold_until = 0;
+  /// True while a `Reload` is waiting for the server to report the result.
+  bool reload_pending = false;
+
   int selected_body = -1;
   int hover_body = -1;
   /// Body whose action popover is open, or -1.
@@ -303,6 +323,8 @@ struct App final {
   ComPtr<IDWriteTextFormat> fmt_log_text;
   ComPtr<IDWriteTextFormat> fmt_log_time;
   ComPtr<IDWriteTextFormat> fmt_pill;
+  /// Button labels, centred so a pill reads the same whatever its width.
+  ComPtr<IDWriteTextFormat> fmt_button;
   ComPtr<IDWriteTextFormat> fmt_hint;
 };
 
@@ -487,6 +509,8 @@ void draw_text(ID2D1RenderTarget& target, std::wstring_view text, IDWriteTextFor
                   DWRITE_TEXT_ALIGNMENT_TRAILING, app.fmt_log_time) &&
       make_format(app.dwrite.Get(), L"Consolas", 10.5F, DWRITE_FONT_WEIGHT_NORMAL,
                   DWRITE_TEXT_ALIGNMENT_CENTER, app.fmt_pill) &&
+      make_format(app.dwrite.Get(), L"Segoe UI", 11.0F, DWRITE_FONT_WEIGHT_NORMAL,
+                  DWRITE_TEXT_ALIGNMENT_CENTER, app.fmt_button) &&
       make_format(app.dwrite.Get(), L"Segoe UI", 10.0F, DWRITE_FONT_WEIGHT_NORMAL,
                   DWRITE_TEXT_ALIGNMENT_TRAILING, app.fmt_hint);
   if (!formats) {
@@ -633,6 +657,41 @@ void push_log(App& app, bool warning, std::wstring text) {
   if (app.log.size() > kMaxLogEntries) {
     app.log.resize(kMaxLogEntries);
   }
+}
+
+/// Shows a banner over the map for `milliseconds`. The banner is for an instruction
+/// that only matters while a task runs, so it always has a deadline: `Reload` and
+/// `Start all` both take seconds, and a status line at the bottom of the window is
+/// easy to miss. Setting a new notice replaces the old one rather than queueing.
+void show_notice(App& app, std::wstring text, ULONGLONG milliseconds) {
+  app.notice = std::move(text);
+  const ULONGLONG now = GetTickCount64();
+  app.notice_deadline = now + milliseconds;
+  app.notice_hold_until = now + std::min(kNoticeMinimumMs, milliseconds);
+  InvalidateRect(app.window, nullptr, FALSE);
+}
+
+/// Drops the banner. Called when the task it describes finishes, and by the clock
+/// tick when its deadline passes.
+///
+/// A task can finish in the same tick it started — a reload against a small
+/// database does — so the clear is deferred to `notice_hold_until` instead of
+/// erasing a message the operator never had time to read. Deferring costs nothing
+/// when the task is slow: the deadline has already passed by then.
+void clear_notice(App& app) {
+  if (app.notice.empty()) {
+    return;
+  }
+  const ULONGLONG now = GetTickCount64();
+  if (now < app.notice_hold_until) {
+    // Ask the clock tick to do it, so the wait needs no timer of its own.
+    app.notice_deadline = app.notice_hold_until;
+    return;
+  }
+  app.notice.clear();
+  app.notice_deadline = 0;
+  app.notice_hold_until = 0;
+  InvalidateRect(app.window, nullptr, FALSE);
 }
 
 [[nodiscard]] std::wstring node_label(const App& app, int body_id) {
@@ -1193,6 +1252,11 @@ void start_all_modules(App& app) {
     push_log(app, true, L"Start all: every node is already running.");
     return;
   }
+  // The gap is a rule of the launch order, so it is stated where the operator
+  // pressed the button, not only in the log.
+  show_notice(app, L"Only " + std::to_wstring(kStartAllDelayMs / 1000) +
+                       L" seconds between every module",
+              kNoticeTimeoutMs);
   push_log(app, false, L"Start all: " + std::to_wstring(app.start_all_queue.size()) +
                            L" modules queued, one every " +
                            std::to_wstring(kStartAllDelayMs / 1000) + L" seconds.");
@@ -1204,6 +1268,9 @@ void start_all_modules(App& app) {
 void start_next_queued_module(App& app) {
   if (app.start_all_queue.empty()) {
     arrange_module_windows(app);
+    // The chain is finished, so the "3 seconds between every module" instruction
+    // has done its job.
+    clear_notice(app);
     push_log(app, app.start_all_skipped != 0,
              L"Start all: " + std::to_wstring(app.start_all_started) + L" started, " +
                  std::to_wstring(app.start_all_skipped) + L" skipped.");
@@ -1221,6 +1288,7 @@ void start_next_queued_module(App& app) {
   } else {
     // The last launch has no successor to wait for, so finish now.
     arrange_module_windows(app);
+    clear_notice(app);
     push_log(app, app.start_all_skipped != 0,
              L"Start all: " + std::to_wstring(app.start_all_started) + L" started, " +
                  std::to_wstring(app.start_all_skipped) + L" skipped.");
@@ -1366,6 +1434,13 @@ void request_refresh(App& app) {
 /// certification database through `options.reload`, then re-read the topology so
 /// the map shows the result immediately. The heavy work runs on the server's tick
 /// thread; this only asks for it and writes the panel line.
+///
+/// The wait is visible: a banner over the map says a few seconds are needed, and
+/// the server's own `certification graph reloaded:` line takes it down. That line
+/// is used instead of the next topology snapshot because a periodic publish can
+/// arrive while the reload is still running, which would lower the banner before
+/// the work finished. The deadline is a backstop, so a reload that never answers
+/// cannot leave the banner on screen for the rest of the session.
 void reload_app(App& app) {
   if (!app.options.reload) {
     // Startup stopped before the server came up, so there is no graph to re-read.
@@ -1375,6 +1450,10 @@ void reload_app(App& app) {
   }
   app.options.reload();
   request_refresh(app);
+  app.reload_pending = true;
+  show_notice(app, L"Reloading: wait a few seconds while the certification database is "
+                   L"re-read\u2026",
+              kNoticeTimeoutMs);
   push_log(app, false,
            L"Reload requested: re-reading Config/Certification.json and the certification "
            L"database.");
@@ -1780,8 +1859,8 @@ void draw_action_pill(App& app, ID2D1RenderTarget& target, const D2D1_RECT_F& pi
   target.DrawRoundedRectangle(D2D1::RoundedRect(pill, 4.0F, 4.0F), app.solid.Get(), 1.0F);
   app.solid->SetColor(!enabled ? rgb(palette(app).faint) : (lifted ? rgb(palette(app).accent_text) : rgb(palette(app).text)));
   const std::wstring text(label);
-  draw_text(target, text, app.fmt_log_text.Get(),
-            D2D1::RectF(pill.left + 8.0F, pill.top, pill.right - 8.0F, pill.bottom),
+  draw_text(target, text, app.fmt_button.Get(),
+            D2D1::RectF(pill.left + 4.0F, pill.top, pill.right - 4.0F, pill.bottom),
             app.solid.Get());
 }
 
@@ -1921,7 +2000,7 @@ void draw_popover(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     target.FillRoundedRectangle(D2D1::RoundedRect(geometry.buttons[index], 3.0F, 3.0F),
                                 app.solid.Get());
     app.solid->SetColor(hot ? rgb(palette(app).on_accent) : rgb(palette(app).text));
-    draw_text(target, labels[index], app.fmt_log_text.Get(), geometry.buttons[index],
+    draw_text(target, labels[index], app.fmt_button.Get(), geometry.buttons[index],
               app.solid.Get());
   }
 }
@@ -1980,6 +2059,30 @@ void draw_zoom_pill(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   app.solid->SetColor(rgb(palette(app).text));
   draw_text(target, percent, app.fmt_pill.Get(),
             D2D1::RectF(pill.left + 24.0F, pill.top, pill.right - 26.0F, pill.bottom),
+            app.solid.Get());
+}
+
+/// Draws the transient instruction banner near the top of the map, centred, so it
+/// reads the same whatever the window size. Nothing is drawn when no notice is
+/// pending, which is the normal state.
+void draw_notice(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
+  if (app.notice.empty()) {
+    return;
+  }
+  const D2D1_RECT_F map = map_rect(size, log_panel_height(app, size));
+  constexpr float kWidth = 560.0F;
+  constexpr float kHeight = 34.0F;
+  const float centre = (map.left + map.right) / 2.0F;
+  const D2D1_RECT_F banner = D2D1::RectF(centre - kWidth / 2.0F, map.top + 14.0F,
+                                         centre + kWidth / 2.0F, map.top + 14.0F + kHeight);
+  app.solid->SetColor(rgb(palette(app).card_raised, 0.97F));
+  target.FillRoundedRectangle(D2D1::RoundedRect(banner, 5.0F, 5.0F), app.solid.Get());
+  // The accent edge states that this is an instruction, not part of the map.
+  app.solid->SetColor(rgb(palette(app).accent));
+  target.DrawRoundedRectangle(D2D1::RoundedRect(banner, 5.0F, 5.0F), app.solid.Get(), 1.5F);
+  app.solid->SetColor(rgb(palette(app).accent_text));
+  draw_text(target, app.notice, app.fmt_button.Get(),
+            D2D1::RectF(banner.left + 12.0F, banner.top, banner.right - 12.0F, banner.bottom),
             app.solid.Get());
 }
 
@@ -2384,6 +2487,7 @@ void paint(App& app) {
     draw_action_row(app, target, size);
     draw_zoom_pill(app, target, size);
     draw_popover(app, target, size);
+    draw_notice(app, target, size);
   } else if (app.page == Page::application) {
     draw_application_page(app, target, size);
   } else {
@@ -2714,6 +2818,16 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       if (app != nullptr) {
         auto* line = reinterpret_cast<replace::gui::DashboardLogLine*>(lparam);
         if (line != nullptr) {
+          // The reload banner comes down on the server's own completion line, not
+          // on the next snapshot: a periodic publish can arrive while the reload
+          // still runs and would retire the banner early. Both the success and the
+          // failure line mean the wait is over.
+          if (app->reload_pending &&
+              (line->text.find(L"certification graph reloaded") != std::wstring::npos ||
+               line->text.find(L"reload failed") != std::wstring::npos)) {
+            app->reload_pending = false;
+            clear_notice(*app);
+          }
           push_log(*app, line->warning, std::move(line->text));
           delete line;
           InvalidateRect(window, nullptr, FALSE);
@@ -2791,6 +2905,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         }
         // A module started from this window may have exited since the last tick.
         poll_modules(*app);
+        // A notice is an instruction about a task in flight, never a permanent
+        // part of the map, so it goes when its deadline passes even if the task it
+        // described never answered.
+        if (!app->notice.empty() && GetTickCount64() >= app->notice_deadline) {
+          clear_notice(*app);
+        }
       }
       InvalidateRect(window, nullptr, FALSE);
       return 0;

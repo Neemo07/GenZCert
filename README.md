@@ -193,7 +193,9 @@ build\msvc-debug\Debug\GenZCert.exe
   already running to the front instead of starting a second copy (PRD D-26).
   `Reload` (or `F5`) re-reads `Config/Certification.json` and the nine certification
   tables and republishes the graph without restarting the process; the previous
-  graph stays in service if the reload fails (PRD D-28).
+  graph stays in service if the reload fails (PRD D-28). A banner over the map says
+  to wait a few seconds while the reload runs, and it goes when the server reports
+  the result; a reload that fails says so the same way (PRD D-46).
 - The window opens dark. The last tab entry switches the whole palette and the window
   frame to the light theme and back, and its label names the theme it switches to
   (`Light` while dark). The choice lasts for the session and is not written to the
@@ -219,11 +221,14 @@ build\msvc-debug\Debug\GenZCert.exe
   launches every node whose executable exists in ascending body-id order (the number
   shown before the module name), one module every three seconds, then lays the
   launched windows out in a grid on the work area and logs how many started and how
-  many were skipped (PRD D-21). `Stop all` ends every process this window
+  many were skipped (PRD D-21). A banner over the map states the rule when the chain
+  starts — `Only 3 seconds between every module` — and goes when the last module has
+  been launched (PRD D-46). `Stop all` ends every process this window
   started and cancels a pending `Start all` chain. `Hide all` hides every running
   module's windows and a second click restores exactly those windows; the map keeps
   every node and link either way. A usable pill lifts to a light accent tint under
-  the pointer; a disabled one keeps its disabled colours (PRD D-22).
+  the pointer; a disabled one keeps its disabled colours (PRD D-22). Every button
+  label is centred in its pill, here and in the node card.
 - The log panel has a search field and a type filter (`All types`,
   `Notifications`, `Warnings`), and the header counts the entries it shows. Its
   rows scroll in a band below the column header, with a drawn scroll bar: the
