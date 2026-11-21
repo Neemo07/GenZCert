@@ -1,36 +1,105 @@
-# GenZCert — C++20 certification server
+# GenZCert
 
-Behavior-compatible C++20 rewrite of the C# certification server. Zero
-third-party dependencies: standard library plus the Windows SDK.
+**A C++20 certification server and cluster console for a Silkroad Online private
+server.** Behaviour-compatible with the original C# implementation — same packet
+bytes, wire strings, and SQL — with no third-party code.
 
-Status: Phase 7 of 8 complete — release gate passed. Blowfish, packet, transfer
-buffer, models, RNG,
-the full security/framing layer (`security_manager`), the .NET-to-ODBC connection
-string mapping, the ODBC connection/cursor layer, the certification graph
-(`certification_manager`) with golden acknowledge parity, the TCP transport
-(`async_server`: accept loop, per-connection reader/writer threads, tick
-dispatch, bounded send/receive backlogs), the configuration loader
-(`common/config`), every certification protocol handler (`server_interface`),
-the billing subsystem (`common/billing`: MD5, HTTP request parser, serial HTTP
-listener, whitelist, `billing_serverstate.asp` and `billing_silkdatacall.asp`),
-and the runnable `GenZCert` binary. `GenZCertConfigEditor.exe` adds a window
-editor for the configuration and an overview of the certification database that
-can also update a single cell. See
-`PRD.md` for the behavioral contract and `IMPLEMENTATION_PLAN.md` for phase order
-and gates.
+![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
+![Windows](https://img.shields.io/badge/platform-Windows-0078D4?logo=windows&logoColor=white)
+![CMake](https://img.shields.io/badge/build-CMake%203.25%2B-064F8C?logo=cmake&logoColor=white)
+![Tests](https://img.shields.io/badge/tests-196%20passing-brightgreen)
+![Dependencies](https://img.shields.io/badge/dependencies-none-success)
 
-## Build
+![The cluster dashboard on a live certification graph](docs/screenshots/dashboard-dark.png)
 
-One script runs the whole matrix (Debug, Release, MinGW) and stops at the first
-failure:
+## Overview
+
+GenZCert runs the certification role of a Silkroad Online server cluster and the
+console used to watch and drive it, in one process. It is a port of an existing
+C# server, so the compatibility surfaces are fixed: packet framing, packet
+ordering, wire strings, opcodes, and the SQL the server issues. The recorded
+golden fixtures in `tests/golden/` are the parity oracle.
+
+The port is complete through Phase 7 of 8; the release gate has passed.
+
+| Binary | What it does |
+| --- | --- |
+| `GenZCert.exe` | Certification server, billing HTTP listener, and the Direct2D cluster dashboard |
+| `GenZCertConfigEditor.exe` | Window editor for `Config/Certification.json` and a browser/editor for the certification database |
+
+## Highlights
+
+- **Byte-compatible port.** Framing, the security handshake, opcodes, and the
+  acknowledge layout match the recorded C# output, quirks included.
+- **No third-party code.** C++20 standard library plus the Windows SDK:
+  Winsock2, ODBC, BCrypt, Direct2D, and DirectWrite.
+- **Live topology.** The map is built from the graph the protocol handlers
+  serve, so the two can never disagree and no second database connection opens.
+- **One process, one window.** The server tick loop runs on its own thread while
+  the window keeps painting; closing the window shuts both down cleanly.
+- **Built-in tooling.** Edit configuration and browse or edit certification
+  tables without leaving the product.
+- **Pinned by tests.** 196 unit tests, golden fixtures recorded from the C#
+  build, and an opt-in live SQL integration test.
+
+## Screenshots
+
+Screenshots use sample data.
+
+### Cluster dashboard
+
+<p align="center">
+  <img src="docs/screenshots/dashboard-dark.png" alt="Cluster dashboard, dark theme" width="49%">
+  <img src="docs/screenshots/dashboard-light.png" alt="Cluster dashboard, light theme" width="49%">
+</p>
+
+One node per certification body, labelled `<body id>-<module name>` and joined to
+its certifier by a dotted link. Only bodies the database marks as serving are
+shown, so a preallocated `Service = 0` slot never appears. A monitor lights while
+its module runs. The strip above the map counts bodies and cords and charts one
+sample per second, and the panel below mirrors every log line the process writes.
+
+### Node actions and body list
+
+<p align="center">
+  <img src="docs/screenshots/dashboard-node-card.png" alt="Node card with Browse, Start, Stop and Hide" width="49%">
+  <img src="docs/screenshots/dashboard-server-page.png" alt="Server bodies page" width="49%">
+</p>
+
+Click a node for its machine, module, shard, and division, plus `Browse`, `Start`,
+`Stop`, and `Hide`. `Browse` remembers the executable per module in
+`Config/Modules.json`; `Start all` launches the cluster in body-id order, one
+module every three seconds, and lays the windows out in a grid. The `Server`
+page lists every body with its certifier.
+
+### Configuration editor
+
+<p align="center">
+  <img src="docs/screenshots/editor-configuration.png" alt="Configuration page" width="49%">
+  <img src="docs/screenshots/editor-database.png" alt="Certification database browser" width="49%">
+</p>
+
+`GenZCertConfigEditor.exe` edits the same file the server reads and can start or
+restart `GenZCert.exe`. The `Database` page connects with the values in its own
+form, lists the nine certification tables, and shows them in a grid. Cells edit
+in place behind a confirmation, and `Add row` / `Edit row` / `Delete row` open a
+single modal form:
+
+<p align="center">
+  <img src="docs/screenshots/editor-row-form.png" alt="Add row form" width="70%">
+</p>
+
+## Quick start
+
+Requirements: Windows 10/11 x64, Visual Studio 2022 (MSVC v143 with the Windows
+SDK), and CMake 3.25 or newer. The MinGW preset needs MinGW-w64 and Ninja.
 
 ```powershell
+# Full matrix: MSVC Debug, MSVC Release, and the MinGW portable core
 powershell -ExecutionPolicy Bypass -File build.ps1
-powershell -ExecutionPolicy Bypass -File build.ps1 -Target debug -SkipTests
-powershell -ExecutionPolicy Bypass -File build.ps1 -Target release
 ```
 
-Manual equivalent for one target:
+One preset at a time:
 
 ```powershell
 cmake --preset msvc-debug
@@ -38,18 +107,19 @@ cmake --build --preset msvc-debug
 ctest --preset msvc-debug
 ```
 
-Presets write to `build/<preset>` (for example `build/msvc-debug`). The folder
-holding the binaries holds the two executables and `Config/` and nothing else:
-static libraries and symbol files go to `build/<preset>/obj/<config>/`, because
-they are link-time intermediates and nothing at run time reads them (PRD D-38).
+Run the server, then edit `Config\Certification.json` next to the binary:
 
-### Copyable output
+```powershell
+build\msvc-debug\Debug\GenZCert.exe
+```
+
+### Copyable build
 
 ```powershell
 cmake --build --preset msvc-release --target dist
 ```
 
-stages `build/msvc-release/dist/`:
+`build/msvc-release/dist/` is the whole runnable tree:
 
 ```
 dist/
@@ -58,42 +128,13 @@ dist/
   Config/Certification.json
 ```
 
-That is the whole runnable tree. The step copies the sample document from
-`config/Certification.json`, not the build tree's copy, so an operator's edited
-file with DPAPI blobs and its `.bak-*` siblings never travel with a build. The
-folder is deleted and recreated on every run, so nothing from an older build
-survives.
-
-Portable core only (no Winsock/ODBC):
-
-```powershell
-cmake --preset mingw
-cmake --build --preset mingw
-ctest --preset mingw
-```
-
-## Layout
-
-```
-GenZCert/
-  config/Certification.json  sample configuration (replace CHANGE_ME)
-  src/common/                portable core: packet, security, models, graph, config
-  src/common/billing/        MD5, HTTP request parsing, HTTP listener, billing routes
-  src/common/config/         JSON parser and the CertificationConfig loader
-  src/common/db/             ODBC layer and the SQL graph loader (Windows only)
-  src/common/net/            packet/security framing (portable) and the TCP
-                             transport (`async_server`, Windows only)
-  src/certification/         server application: handlers, listener owner, main
-  src/editor/                window config editor and certification-DB browser
-  src/gui/                   cluster dashboard layout, graph source, Direct2D window
-  tests/                     test framework, unit tests, golden fixtures
-```
+The source document from `config/Certification.json` is copied in, never the
+build tree's edited copy, and the folder is recreated on every run.
 
 ## Configuration
 
 The server reads `Config/Certification.json` relative to the working directory.
-The field names are unchanged from the C# configuration; only the encoding is
-JSON:
+Field names are unchanged from the C# configuration; only the encoding is JSON:
 
 ```json
 {
@@ -109,322 +150,139 @@ JSON:
 }
 ```
 
-- `CertificationConnectionString` and `Billing.ConnectionString` are required.
-- `Billing.IP`, `Billing.Port` (integer 0-65535) are required.
-- `OdbcDriver` is optional at the root and under `Billing`.
-- `WhitelistHosts` and `WhitelistIPs` are optional arrays of strings.
+- Both connection strings, `Billing.IP`, and `Billing.Port` are required.
+  `OdbcDriver` is optional at the root and under `Billing`; the whitelists are
+  optional arrays.
 - Unknown members are ignored. Duplicate members, wrong types, comments, and
   trailing content are rejected with a byte offset and a non-zero exit.
-- Credentials are never logged.
-- A connection string, the billing IP, its connection string, and each whitelist
-  entry may be stored encrypted as `dpapi:` + base64 ciphertext (Windows DPAPI,
-  current user and machine); the loader reveals them before use and plaintext is
-  still accepted (PRD D-24). The editor writes them that way, so the saved file
-  has no readable credentials, billing host, or whitelist. `Billing.Port` and the
-  ODBC driver names stay readable. A blob copied to another machine or user
-  account cannot be revealed, so re-enter the value there.
-
-The build installs `config/Certification.json` as `Config/Certification.json`
-next to `GenZCert.exe` when that file is absent. An existing copy is never
-overwritten, so your edits survive rebuilds.
+- Credentials are never logged. The connection strings, the billing IP, and each
+  whitelist entry may be stored as `dpapi:` + base64 ciphertext (Windows DPAPI,
+  current user and machine); plaintext is still accepted. The editor writes them
+  encrypted, so the saved file holds no readable credential or host.
+- A plain build leaves an existing `Config/Certification.json` alone, so edits
+  survive rebuilds. Only the `dist` target recreates its own folder from the
+  source document.
 
 `GenZCertConfigEditor.exe` edits the same file and can browse the certification
-database. See [Configuration editor](#configuration-editor).
+database. Its shard-maintenance section calls `_UpdateAgentCount`,
+`_UpdateShardMaxUser`, and `_UpdateShardName` with bound parameters after
+validating the inputs.
 
-## Run
+## What the server serves
 
-```powershell
-build\msvc-debug\Debug\GenZCert.exe
-# the build already placed Config\Certification.json next to it; edit it there
-# or delete it and rebuild to restore the sample
-```
-
-`GenZCert.exe` is one Win32 GUI application: the certification server and its
-cluster dashboard. It loads the certification graph, loads the billing database,
-binds `Billing.IP:Billing.Port`, binds
-`CertificationMachine.PrivateIP:CertificationBody.BindPort`, and shows the window.
-The server's tick loop runs on its own thread while the window pumps messages, so
-the listeners keep serving while the map is on screen.
+- **Certification protocol** over TCP on
+  `CertificationMachine.PrivateIP:CertificationBody.BindPort`, with the original
+  security handshake, opcode set, and acknowledge layout.
+- **Billing HTTP** (plain HTTP, whitelisted by client address):
+  - `GET /billing_serverstate.asp` → `1`
+  - `GET /billing_silkdatacall.asp?JID=<int>` → `1:<own>,<gift>,<mileage>,<md5>`,
+    or `-2` for a malformed JID. A database failure answers 500 and the
+    listener keeps serving.
+- **SQL** over ODBC. .NET connection strings are mapped to ODBC keywords
+  (`Data Source`→`SERVER`, `Initial Catalog`→`DATABASE`, `User ID`→`UID`,
+  `Password`→`PWD`, …); unknown keys are dropped with a warning that never
+  prints the value. Without `OdbcDriver`, the first working name of `ODBC Driver
+  18`, `17`, `11`, or `SQL Server` is used, and `Encrypt=No` is appended when the
+  input names no encryption.
 
 Close the window to stop: the tick loop ends, connections close, the billing
-listener stops, the certification body state is set to `Exit` in memory, and the
-process exits 0 within about a second. A missing configuration file, a document the
-loader rejects, an unreachable database, or a bind conflict is logged into the
-window's log panel while the demo map is drawn (PRD D-6).
+listener stops, and the process exits 0 within about a second. A bad
+configuration, unreachable database, or bind conflict is logged into the window
+while the demo map stays up.
 
-Billing endpoints (plain HTTP, whitelisted by client address):
+## Dashboard controls
 
-- `GET /billing_serverstate.asp` → `1`
-- `GET /billing_silkdatacall.asp?JID=<int>` → `1:<own>,<gift>,<mileage>,<md5>`,
-  or `-2` for a malformed JID. A database failure answers 500 and the listener
-  keeps serving (PRD D-7).
+| Input | Action |
+| --- | --- |
+| Wheel / zoom pill | Zoom |
+| Drag / arrow keys | Pan |
+| `F` / pill centre | Re-centre |
+| Click a node | Open its action card |
+| `F5` | Reload configuration and database |
+| `Esc` | Close the card, then the window |
+| `Start all` / `Stop all` / `Hide all` | Drive the module processes |
 
-## Cluster dashboard
+`Reload` re-reads `Config/Certification.json` and the nine certification tables
+and republishes the graph without a restart; the previous graph stays in service
+if the reload fails. A banner over the map explains the wait and goes when the
+server reports the result. The log panel has a search field, a type filter, and a
+drawn scroll bar.
 
-The dashboard is the window of `GenZCert.exe`; the server has no separate console
-binary:
+## Project layout
 
-```powershell
-cmake --preset msvc-debug
-cmake --build --preset msvc-debug
-build\msvc-debug\Debug\GenZCert.exe
 ```
-
-- Builds only with MSVC (Direct2D/DirectWrite). The MinGW preset builds the
-  portable core with `-DSRO_BUILD_SERVER=OFF` and no GUI sources.
-- Reads the graph the server already loaded, so the map and the protocol handlers
-  cannot disagree and no second database connection is opened.
-- One node per `ServerBody` row, drawn as a monitor glyph labelled
-  `<body id>-<module name>` and joined to its certifier by a dotted right-angle
-  link. `SR_Client`, `ServiceManager`, `JmxMsgSvr`, `JmxMessenger`, and `SMC` are
-  hidden. A row with `Service = 0` is an empty slot the schema preallocates, not a
-  server: it is dropped when the graph loads, so it is absent from the map, from
-  the handlers, and from the acknowledge a client receives (PRD D-25, D-45).
-  `_ServerCord` is start order only and is not drawn. Missing certifiers and cycles
-  are drawn at depth 0 instead of being dropped.
-- The window opens on the live topology; if startup fails the demo map stays and
-  the log panel shows the reason.
-- Layout: tab strip (`Application`, `Server`, `Setting`,
-  `CERTIFICATION / CLUSTER CONTROL`, `Reload`, theme switch), sampling strip (body and cord
-  counters, one sample per second on a fixed 120 ceiling), dotted map, zoom pill, and
-  a log panel that mirrors every log line the process writes. All six tabs are the
-  same flat text entry, with the active one highlighted. `Setting` opens
-  `GenZCertConfigEditor.exe` from the binary's folder, or brings the editor that is
-  already running to the front instead of starting a second copy (PRD D-26).
-  `Reload` (or `F5`) re-reads `Config/Certification.json` and the nine certification
-  tables and republishes the graph without restarting the process; the previous
-  graph stays in service if the reload fails (PRD D-28). A banner over the map says
-  to wait a few seconds while the reload runs, and it goes when the server reports
-  the result; a reload that fails says so the same way (PRD D-46).
-- The window opens dark. The last tab entry switches the whole palette and the window
-  frame to the light theme and back, and its label names the theme it switches to
-  (`Light` while dark). The choice lasts for the session and is not written to the
-  configuration file (PRD D-37).
-- Per-monitor DPI aware: the window size, strips, and map are scaled from logical
-  units, so the layout stays crisp and clickable when Windows scales the display
-  (PRD D-26).
-- The map opens at 80 %. Controls: wheel or the zoom pill = zoom, drag or the arrow
-  keys = pan, `F` or the pill centre = re-centre, F5 = reload, click = select a node.
-- Clicking a node opens a card with its machine, module, shard and division plus
-  `Browse`, `Start`, `Stop`, and `Hide`. `Browse` picks the executable that module
-  starts and remembers it per module name in `Config/Modules.json` next to the
-  binary, so every instance of that module uses it and the choice survives a
-  restart (PRD D-18). A malformed file is reported in the log and re-read on the
-  next Start, so fixing it needs no restart. `Start` launches the browsed
-  executable, otherwise `<module>.exe` from the binary's folder, and warns when
-  neither exists; the child runs in the executable's own folder. `Stop` only ends a
-  process this window started. `Hide` hides that module's own windows, not its map
-  node, so the tree stays complete. A monitor is lit only while its module runs,
-  except the certification body's own monitor, which is lit from the first frame
-  because this process is that module (PRD D-20).
-- The map's left edge carries `Start all`, `Stop all`, and `Hide all`. `Start all`
-  launches every node whose executable exists in ascending body-id order (the number
-  shown before the module name), one module every three seconds, then lays the
-  launched windows out in a grid on the work area and logs how many started and how
-  many were skipped (PRD D-21). A banner over the map states the rule when the chain
-  starts — `Only 3 seconds between every module` — and goes when the last module has
-  been launched (PRD D-46). `Stop all` ends every process this window
-  started and cancels a pending `Start all` chain. `Hide all` hides every running
-  module's windows and a second click restores exactly those windows; the map keeps
-  every node and link either way. A usable pill lifts to a light accent tint under
-  the pointer; a disabled one keeps its disabled colours (PRD D-22). Every button
-  label is centred in its pill, here and in the node card.
-- The log panel has a search field and a type filter (`All types`,
-  `Notifications`, `Warnings`), and the header counts the entries it shows. Its
-  rows scroll in a band below the column header, with a drawn scroll bar: the
-  wheel scrolls the list while the pointer is over the panel (and still zooms the
-  map elsewhere), a press on the track jumps, and the thumb can be dragged. The
-  bar hides when every visible entry fits (PRD D-31).
-- Read-only with respect to the database: it never writes one.
-
-## Configuration editor
-
-`GenZCertConfigEditor.exe` is a window companion. It edits the same
-`Config/Certification.json` the server reads, browses the certification
-database, and can start or restart the server; it never binds a port itself.
-
-```powershell
-build\msvc-debug\Debug\GenZCertConfigEditor.exe
+GenZCert/
+  config/                    source configuration copied beside the binaries
+  database/                  SRO_CERTIFICATION schema and maintenance procedures
+  src/common/                portable core: graph, logging, redaction, secrets
+  src/common/billing/        MD5, HTTP request parsing, HTTP listener, billing routes
+  src/common/config/         JSON parser and the CertificationConfig loader
+  src/common/crypto/         Blowfish and the security handshake tables
+  src/common/db/             ODBC layer and the SQL graph loader (Windows only)
+  src/common/models/         wire models serialized like the C# marshaller
+  src/common/net/            packet/security framing (portable) and the TCP transport
+  src/common/util/           endian helpers, hex dump, diagnostics
+  src/certification/         server application: handlers, listener owner, main
+  src/editor/                window config editor and certification-DB browser
+  src/gui/                   dashboard layout, graph source, Direct2D window
+  tests/                     framework, unit tests, golden fixtures
+  docs/screenshots/          the images in this README
 ```
-
-- Two pages in the left rail: `Configuration` and `Database`.
-- A header button starts or restarts `GenZCert.exe`. It reads `Start GenZCert.exe`
-  when no server runs from the editor's folder and `Restart GenZCert.exe` when one
-  does. Start launches the dashboard beside the editor with that folder as its
-  working directory; Restart asks first, then closes the running server (a clean
-  `WM_CLOSE`, ending the process only if it does not exit within three seconds) and
-  launches it again. Only this folder's `GenZCert.exe` is touched, so another copy
-  elsewhere is left alone (PRD D-32).
-- Left of it, a `Light theme` / `Dark theme` button switches the editor's palette and
-  its window frame; it reads `Dark theme` while dark and opens dark, and the choice
-  lasts for the session only (PRD D-37).
-- Resolves `Config/Certification.json` against the working directory, the same rule
-  `GenZCert.exe` uses, and prints the resolved path under the page title.
-- The form holds all nine fields: certification connection string and its ODBC
-  driver, billing IP and port, billing connection string and its ODBC driver, and
-  the whitelist host and IP lists. Click a field to edit it, Tab / Shift+Tab to move
-  between fields, `Esc` to leave the field. The lists are comma-separated text.
-- `Save` (or Ctrl+S) writes the file. Validation mirrors the server's parser: a
-  missing connection string or a port outside 1-65535 marks the field and refuses to
-  save, so the editor cannot produce a document the server rejects. An empty ODBC
-  driver field removes the key so auto-detection applies.
-- The write goes to a temporary file and is swapped in, so a failed write cannot
-  leave a truncated config. The connection strings, billing IP, and every whitelist
-  entry are stored as DPAPI blobs, so the file on disk has no readable credential
-  or address and the form still shows the revealed value on reload (PRD D-24). The
-  footer reads `Saved` or `Unsaved changes`, and `Reload` (enabled only when there
-  are unsaved edits) re-reads the file.
-- Text fields support the usual editing keys: click to place the caret, drag to
-  select, Shift+arrow / Shift+Home / Shift+End to extend, Ctrl+A, Ctrl+C, Ctrl+V.
-- The `Database` page's connection inputs are the same kind of control: click to
-  place the caret, drag or Shift+arrow to select, Ctrl+A, Ctrl+C, Ctrl+V, and
-  Backspace/Delete. A double click selects the whole value, and dragging out of it
-  extends the selection. The password field copies and pastes as text even though
-  it paints dots.
-- `Database` → `Connect` opens the certification database with the values currently
-  in the form, so a corrected connection string can be tried before saving. The
-  button turns into `Disconnect`. The header reports the module, body and cord
-  counts, then a table list opens `Module`, `Content`, `Division`, `Farm`,
-  `FarmContent`, `Shard`, `ServerMachine`, `ServerBody`, or `ServerCord` as a grid
-  (`SELECT TOP 200 *`, `NULL` shown greyed).
-- Click an editable cell to change it: Enter commits, Escape cancels. Every cell
-  edits like a text box — the click places the caret where it landed, a drag
-  selects, a double click selects the whole value, and Ctrl+A, Ctrl+C, Ctrl+V,
-  Backspace, Delete, and Shift+arrow/Home/End work — so a paste or a keystroke
-  replaces the selection instead of appending. A confirmation dialog names the
-  table, column, old value,
-  and new value, and the update is a parameterised `UPDATE`. A primary-key cell
-  opens in a read-only box: it takes the caret, drag, and double-click selection
-  like any other cell, and Ctrl+A/Ctrl+C copy the id, while typing and pasting
-  are ignored
-  and Enter or Escape just closes it (PRD D-42). An emptied
-  cell becomes `NULL`, and a row that changed after it was read is refused rather
-  than overwritten (PRD D-24). The footer reports the result, including a foreign-key
-  violation.
-- `Add row`, `Edit row`, and `Delete row` sit in the band under the table list and
-  open one modal form: a box for every column, a `NULL` tick on each, and
-  `Cancel`/`Insert row`/`Save row` in its footer. A box left empty is left out of the
-  statement, so an identity column or a default keeps the server's value, and a
-  ticked box writes real SQL `NULL` instead of the four characters. `Edit row` and
-  `Delete row` act on the row you last pressed in the grid; a whole-row edit is one
-  parameterised `UPDATE` naming only the columns that changed, and a delete refuses
-  unless the key matches exactly one row — the same rule a single-cell write uses. A
-  key box is read-only while editing but can be selected and copied, and an add must
-  fill the key, because the schema's keys are plain `NOT NULL` integers with no
-  identity. Both actions ask first and name what they will do
-  (PRD D-27, D-44).
-- `Shard maintenance` holds the three supported procedures, with the values checked
-  before the call: `_UpdateAgentCount` (1–8 agents), `_UpdateShardMaxUser`
-  (shard id 0–32767, 1–32767 users), and `_UpdateShardName` (shard id, 1–32
-  characters). Each is sent as `{call [dbo].[_Update…] (?)}` with bound parameters,
-  so nothing typed is spliced into SQL, and the footer names the action and the
-  procedure that ran — `Agent count set to 3. _UpdateAgentCount ran.` — or the same
-  action with the error the server returned (PRD D-27, D-40).
-- The table list and the grid both have a drawn scroll bar: the wheel goes to
-  whichever band the pointer is over, a click on the track jumps, and the thumb can
-  be dragged. Both bars hide when the content fits (PRD D-29). The grid also has a
-  horizontal bar along its bottom: drag it, click its track, tilt the wheel, or hold
-  Shift and turn the wheel to reach columns wider than the card, and the row band
-  stops above it so no row hides under the bar (PRD D-43).
-- `Shard maintenance` is a sub-section under the browser, behind its own divider, and
-  the Shard ID box shared by both shard actions starts at `64` (PRD D-29).
-- MSVC only, like the server; the MinGW preset builds the portable core and the
-  form logic tests but not the window.
 
 ## Tests
 
 `ctest` runs the unit suite. Golden fixtures in `tests/golden/` are data recorded
-from the original C# implementation (never hand-written) and are committed with
-the port; the fixture generator was removed together with the C# tree after the
-release gate, so the recorded vectors are the parity oracle now.
+from the original C# implementation and are committed with the port; the fixture
+generator was removed with the C# tree after the release gate, so the recorded
+vectors are the parity oracle now.
 
 The SQL integration test is opt-in: set `SRO_TEST_CONNECTION_STRING` to an
-original .NET connection string and it loads a live certification database,
+original .NET connection string and it loads a live certification database;
 otherwise it reports `SKIPPED` and the rest of the suite runs without SQL Server.
-The billing tests use a fake `ISilkDataProvider`, so they never need SQL Server
-either.
-
-Run a subset with the test-name filter:
+Billing tests use a fake `ISilkDataProvider`, so they never need SQL Server
+either. Run a subset with a test-name filter:
 
 ```powershell
 build\msvc-debug\tests\Debug\GenZCert_tests.exe billing
 ```
 
-## ODBC drivers and connection strings
+## Compatibility
 
-Connection strings stay in the original .NET spelling
-(`Data Source=...;Initial Catalog=...;User ID=...;Password=...`). They are mapped
-to ODBC keywords at startup (`Data Source`→`SERVER`, `Initial Catalog`→`DATABASE`,
-`User ID`→`UID`, `Password`→`PWD`, ...). Unknown keys are dropped with a warning
-that never prints the value.
+The compatibility surfaces are packet bytes, packet ordering, wire strings, the
+configuration schema, the SQL queries, and the billing HTTP bodies. `PRD.md` §6
+maps every used C# source file to its C++ component and phase, and §8 lists the
+approved deviations.
 
-- Without `OdbcDriver`, the driver is taken from the input `Driver` key, or the
-  first working name of: `ODBC Driver 18 for SQL Server`,
-  `ODBC Driver 17 for SQL Server`, `ODBC Driver 11 for SQL Server`, `SQL Server`.
-- `OdbcDriver` may be set at the document root (certification database) and under
-  `Billing` (account database).
-- `Encrypt=No` is appended when the input names no encryption, matching the
-  `SqlClient` default against legacy servers. For an encrypted server set
-  `Encrypt=Yes`; add `TrustServerCertificate=Yes` only when the certificate is
-  not trusted by the machine.
-- The connection string is never logged. Startup failures report driver
-  diagnostics only and exit non-zero (PRD D-6).
+## Limitations
 
-## Parity matrix
-
-`PRD.md` §6 maps every used C# source file to its C++ component and phase. The
-compatibility surfaces are packet bytes, packet ordering, wire strings, the
-configuration schema, the SQL queries, and the billing HTTP bodies. The recorded
-golden fixtures and the tests pin those surfaces; the C# tree itself was removed
-after the release gate.
-
-## Known limitations
-
-- Windows only for the runnable server (Winsock2, ODBC). The packet, security,
-  model, config, and billing parsing code is portable C++20.
-- `Billing.IP` must be a literal IPv4 address; `HttpListener` wildcards (`*`, `+`)
-  are written as `0.0.0.0`. `CertificationMachine.PrivateIP` must also be IPv4.
-- Plain TCP and plain HTTP remain, matching the original trust model; there is no
-  TLS.
-- The billing HTTP server implements the subset the clients use (request line,
-  decoded path and query, `Content-Length`, close after response). It does not
-  implement keep-alive, chunked bodies, or TLS.
+- Windows only for the runnable server (Winsock2, ODBC) and for both windows.
+  The packet, security, model, config, and billing parsing code is portable C++20
+  and builds with the MinGW preset.
+- Plain TCP and plain HTTP remain, matching the original trust model; there is
+  no TLS, keep-alive, or chunked-body support.
+- `Billing.IP` and `CertificationMachine.PrivateIP` must be literal IPv4
+  addresses; `*` and `+` are written as `0.0.0.0`.
 - Sending a packet before the handshake, other than the expected `0x9000`, is
   rejected, as in the original.
-- No real SRO client, production traffic, or real module executables were available
-  in the development environment; those remain unverified (see `PRD.md` §9). Module
-  start/stop/hide was exercised with `notepad`, `mspaint`, and `calc` as stand-ins.
-- The configuration editor's database browser, a single-cell write, a row insert, and
-  the three shard-maintenance procedures were verified against a live
-  `SRO_CERTIFICATION` database; the dashboard's live-topology path was verified with
-  that database's graph as well as the demo fallback and the driver failure path.
-  DPAPI round-trips (connection strings, billing IP, whitelist) and the
-  no-readable-secret-on-disk claim are covered by unit tests, and redaction is
-  covered by the logger test. Not verified: a `GenZCert.exe` certification bind on a
-  machine whose `ServerMachine.szPrivateIP` matches its own address, a real SRO
-  client, production traffic, and scaled-DPI rendering on a non-100 % display.
-- The shipped `database/SRO_CERTIFICATION.sql` disagreed with itself until D-40: it
-  created `ServerBody`, `ServerCord`, `Shard`, and six other unprefixed tables, while
-  all twelve of its procedures referenced the underscore-prefixed forms that only
-  exist in `SILKROAD_CERTIFICATION`. The procedure bodies now name the tables the
-  script creates. Corrected bodies were applied to a live `SRO_CERTIFICATION` inside
-  a transaction that was then rolled back, and all three `_Update.` procedures
-  executed without error. A database still holding the earlier copies keeps failing
-  with `Invalid object name` until the script is re-run against it.
-- The dashboard is the MSVC-only window of `GenZCert.exe` and shares its process;
-  there is no separate dashboard binary. `GenZCertConfigEditor.exe` is a separate
-  MSVC-only window application (PRD D-19, D-23); it starts and restarts `GenZCert.exe`
-  through the header button but never binds a port itself.
+- No real SRO client or production traffic was available; those paths remain
+  unverified (see `PRD.md` §9). Module start/stop/hide was exercised with
+  stand-in executables.
+- The shipped `database/SRO_CERTIFICATION.sql` names the tables its procedures
+  use; a database created from an earlier copy fails with `Invalid object name`
+  until the script is re-run against it.
+- `.gitignore` covers `config/`, so `config/Certification.json` is absent from a
+  fresh clone. The post-build copy and the `dist` target read it from the source
+  path, so the file must exist before either runs.
 
 ## Rollback
 
 Documentation changes are docs-only. Code rollback is per phase, using the phase
-boundaries in `IMPLEMENTATION_PLAN.md`: Phase 6 is the billing files plus the
-wiring in `certification/main.cpp`; Phase 5 is the server, handlers, and
-configuration; earlier phases are additive libraries. The golden fixtures are
-committed data, so they stay valid across any rollback.
+boundaries in `IMPLEMENTATION_PLAN.md`; earlier phases are additive libraries,
+so a phase can be dropped without touching the ones before it. The golden
+fixtures are committed data and stay valid across any rollback.
 
-## Deviations
+## Documentation
 
-Approved differences from the C# implementation are listed in `PRD.md` §8.
-Protocol bytes, packet ordering, and wire strings are not deviating surfaces.
+- [`PRD.md`](PRD.md) — behavioural contract, parity matrix, and approved deviations
+- [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) — phase order and gates
+- [`AGENTS.md`](AGENTS.md) — repository rules for contributors
