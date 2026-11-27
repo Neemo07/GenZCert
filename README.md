@@ -66,11 +66,18 @@ sample per second, and the panel below mirrors every log line the process writes
   <img src="docs/screenshots/dashboard-server-page.png" alt="Server bodies page" width="49%">
 </p>
 
-Click a node for its machine, module, shard, and division, plus `Browse`, `Start`,
-`Stop`, and `Hide`. `Browse` remembers the executable per module in
-`Config/Modules.json`; `Start all` launches the cluster in body-id order, one
-module every three seconds, and lays the windows out in a grid. The `Server`
-page lists every body with its certifier.
+Click a node for its machine, module, shard, and division. The Certification
+node's card shows only those facts; every other module's card also offers
+`Browse`, `Start`, `Stop`, and `Hide` (which reads `Unhide` once its windows are
+hidden). `Start` is greyed out while that module runs; `Stop` and `Hide` are
+greyed out until it runs. `Browse` remembers the
+executable per module in `Config/Modules.json`; `Start all` launches the cluster
+in body-id order, one module every three seconds, and lays the windows out in a
+grid. The map's action row also has `Open SMC.exe`, which opens an SMC card with
+the same four actions: `Browse` remembers the chosen `SMC.exe` in
+`Config/Modules.json`, `Start` falls back to the copy beside the binaries, and
+`Hide`/`Unhide` toggles its windows. The `Server` page lists every body with its
+certifier.
 
 ### Configuration editor
 

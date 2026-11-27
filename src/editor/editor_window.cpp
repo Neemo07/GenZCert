@@ -160,9 +160,10 @@ struct App final {
 
   Page page = Page::configuration;
 
-  /// Active theme. Dark is the default look; the header's theme button switches it
-  /// and the window chrome follows, so the caption never disagrees with the content.
-  bool dark_theme = true;
+  /// Active theme. Light is the default look (owner request); the header's theme
+  /// button switches it and the window chrome follows, so the caption never
+  /// disagrees with the content.
+  bool dark_theme = false;
 
   ConfigForm form;
   ConfigForm saved;

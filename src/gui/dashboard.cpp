@@ -51,6 +51,10 @@ constexpr wchar_t kWindowTitle[] = L"GenZCert \x2014 Certification cluster";
 constexpr UINT kSnapshotReady = WM_APP + 1;
 constexpr UINT kLogLine = WM_APP + 2;
 constexpr UINT kBrowseRequest = WM_APP + 3;
+constexpr int kNoBody = -1;
+/// SMC is an external tool, not a certification body. It uses a reserved key in
+/// the module-state maps and in the deferred `Browse` message.
+constexpr int kSmcBodyId = -2;
 constexpr UINT_PTR kClockTimer = 1;
 /// One-shot timer that spaces `Start all` launches out.
 constexpr UINT_PTR kStartAllTimer = 2;
@@ -232,6 +236,10 @@ struct App final {
   int popover_body = -1;
   /// Button under the cursor inside the popover, or -1.
   int popover_hot = -1;
+  /// SMC is not a map node: its card is opened by the action pill and carries the
+  /// same four actions as a monitor card.
+  bool smc_card_open = false;
+  int smc_card_hot = -1;
   /// Action pill under the cursor on the map (`ActionPill`), or -1 when none.
   int action_hot = -1;
   /// Tab entry under the cursor (`Tab`), or -1 when the pointer is elsewhere.
@@ -245,9 +253,10 @@ struct App final {
 
   Page page = Page::cluster;
 
-  /// Active theme. Dark is the default look; the sixth strip entry switches it and
-  /// the window chrome follows, so the caption never disagrees with the content.
-  bool dark_theme = true;
+  /// Active theme. Light is the default look (owner request); the sixth strip
+  /// entry switches it and the window chrome follows, so the caption never
+  /// disagrees with the content.
+  bool dark_theme = false;
 
   /// Per-node operator state: the process this window started for it.
   std::map<int, ModuleState> modules;
@@ -272,8 +281,9 @@ struct App final {
   std::wstring log_search;
   int log_filter = 0;
   bool log_search_focused = false;
-  /// Vertical scroll offset of the log rows in logical pixels, measured from the
-  /// newest entry. Zero shows the newest line, which is the state the panel opens in.
+  /// Vertical scroll offset of the log rows in logical pixels, measured up from
+  /// the bottom of the list. Zero keeps the newest line in the bottom row, which
+  /// is the state the panel opens in; a larger value reveals older lines above.
   float log_scroll = 0.0F;
   bool log_drag = false;
   /// Height of the log panel. The grip on its top edge drags it, and a double
@@ -645,9 +655,10 @@ void fit_view(App& app) {
 }
 
 
-/// Appends one entry, newest at the front. The panel draws `app.log` from the
-/// first element down, so the newest line is always the top row and older lines
-/// fall towards the bottom (owner request: newest at top, older below).
+/// Appends one entry, newest at the front. The panel walks the vector backwards,
+/// so the oldest kept line is the top row and the newest is always the bottom row
+/// (owner request: older above, recent below). Keeping the insertion order means
+/// trimming the oldest entries is still a single `resize` at the back.
 void push_log(App& app, bool warning, std::wstring text) {
   LogEntry entry;
   entry.warning = warning;
@@ -695,6 +706,9 @@ void clear_notice(App& app) {
 }
 
 [[nodiscard]] std::wstring node_label(const App& app, int body_id) {
+  if (body_id == kSmcBodyId) {
+    return L"SMC";
+  }
   const replace::gui::ClusterNode* node = snapshot_node(app, body_id);
   if (node == nullptr) {
     return L"node";
@@ -943,17 +957,19 @@ void save_module_overrides(const App& app) {
 
 /// Asks for the executable this module should start and remembers the choice,
 /// the way the reference window's `Browse...` button does. The pick starts in the
-/// folder of the current choice so a sibling binary is one click away.
+/// folder of the current choice so a sibling binary is one click away. SMC is an
+/// external tool, so it takes the same path under its own reserved key.
 void browse_module(App& app, int body_id) {
   const replace::gui::ClusterNode* node = snapshot_node(app, body_id);
-  if (node == nullptr) {
+  const bool smc = body_id == kSmcBodyId;
+  if (!smc && node == nullptr) {
     return;
   }
   load_module_overrides(app);
   const std::wstring label = node_label(app, body_id);
   // The refresh timer keeps running while the file dialog's modal loop is open,
   // so `node` may dangle by the time the dialog returns. Keep the module name.
-  const std::string module = node->module;
+  const std::string module = smc ? "SMC" : node->module;
 
   std::wstring start = executable_directory();
   const auto override = app.module_paths.find(module);
@@ -971,7 +987,7 @@ void browse_module(App& app, int body_id) {
   dialog.lpstrFilter = L"Programs (*.exe)\0*.exe\0All files (*.*)\0*.*\0";
   dialog.lpstrFile = buffer.data();
   dialog.nMaxFile = static_cast<DWORD>(buffer.size());
-  dialog.lpstrTitle = L"Choose the executable this module starts";
+  dialog.lpstrTitle = smc ? L"Choose SMC.exe" : L"Choose the executable this module starts";
   dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
   if (GetOpenFileNameW(&dialog) == FALSE) {
     const DWORD failure = CommDlgExtendedError();
@@ -999,9 +1015,11 @@ void browse_module(App& app, int body_id) {
 /// `Start all` can report how many nodes it really launched.
 [[nodiscard]] bool start_module(App& app, int body_id) {
   const replace::gui::ClusterNode* node = snapshot_node(app, body_id);
-  if (node == nullptr) {
+  const bool smc = body_id == kSmcBodyId;
+  if (!smc && node == nullptr) {
     return false;
   }
+  const std::string module = smc ? "SMC" : node->module;
   ModuleState& state = app.modules[body_id];
   const std::wstring label = node_label(app, body_id);
   if (state.running) {
@@ -1016,8 +1034,8 @@ void browse_module(App& app, int body_id) {
     return false;
   }
   load_module_overrides(app);
-  std::wstring executable = directory + L"\\" + widen(node->module) + L".exe";
-  const auto override = app.module_paths.find(node->module);
+  std::wstring executable = directory + L"\\" + widen(module) + L".exe";
+  const auto override = app.module_paths.find(module);
   if (override != app.module_paths.end() && !override->second.empty()) {
     executable = override->second;
   }
@@ -1767,6 +1785,13 @@ void draw_monitor(App& app, ID2D1RenderTarget& target, D2D1_POINT_2F center, boo
   return true;
 }
 
+/// The certification body is this process: it has no child executable to browse,
+/// start, stop, or hide, so its card carries the node facts alone (owner request).
+[[nodiscard]] bool card_has_actions(const App& app) {
+  const replace::gui::ClusterNode* node = snapshot_node(app, app.popover_body);
+  return node != nullptr && !is_certification_module(node->module);
+}
+
 void draw_nodes(App& app, ID2D1RenderTarget& target) {
   for (const LayoutNode& placed : app.layout.nodes) {
     const replace::gui::ClusterNode* node = snapshot_node(app, placed.body_id);
@@ -1809,14 +1834,17 @@ enum class ActionPill : int {
   start_all = 0,
   stop_all = 1,
   hide_all = 2,
+  smc = 3,
 };
 
-/// Left-hand action row on the map: `Start all`, `Stop all`, `Hide all`. They
-/// act on the module processes and their windows, never on the map itself.
+/// Left-hand action row on the map: `Start all`, `Stop all`, `Hide all`, and
+/// `Open SMC.exe`. They act on the module processes and their windows, never on
+/// the map itself.
 struct ActionRow final {
   D2D1_RECT_F start_all{};
   D2D1_RECT_F stop_all{};
   D2D1_RECT_F hide_all{};
+  D2D1_RECT_F smc{};
 };
 
 [[nodiscard]] ActionRow action_row(const App& app, D2D1_SIZE_F size) {
@@ -1834,6 +1862,8 @@ struct ActionRow final {
                              row.start_all.bottom + kGap + kHeight);
   row.hide_all = D2D1::RectF(left, row.stop_all.bottom + kGap, right,
                              row.stop_all.bottom + kGap + kHeight);
+  row.smc = D2D1::RectF(left, row.hide_all.bottom + kGap, right,
+                        row.hide_all.bottom + kGap + kHeight);
   return row;
 }
 
@@ -1880,6 +1910,9 @@ void draw_action_pill(App& app, ID2D1RenderTarget& target, const D2D1_RECT_F& pi
   if (hits(row.hide_all)) {
     return static_cast<int>(ActionPill::hide_all);
   }
+  if (hits(row.smc)) {
+    return static_cast<int>(ActionPill::smc);
+  }
   return -1;
 }
 
@@ -1904,6 +1937,8 @@ void draw_action_row(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   const bool hidden = any_window_hidden(app);
   draw_action_pill(app, target, row.hide_all, hidden ? L"Unhide all" : L"Hide all",
                    running || hidden, app.action_hot == static_cast<int>(ActionPill::hide_all));
+  draw_action_pill(app, target, row.smc, L"Open SMC.exe", true,
+                   app.action_hot == static_cast<int>(ActionPill::smc));
 }
 
 /// Screen rectangle of one placed node, at the current zoom and pan.
@@ -1916,7 +1951,24 @@ void draw_action_row(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
 struct PopoverGeometry final {
   D2D1_RECT_F card{};
   D2D1_RECT_F buttons[4]{};
+  /// False when no card is open, or for the certification body, whose card has
+  /// no actions at all.
+  bool actions = false;
 };
+
+/// One button row at the bottom of a card. Both the node popover and the SMC
+/// card use it, so their hit targets stay exactly where they are painted.
+void fill_card_buttons(const D2D1_RECT_F& card, D2D1_RECT_F (&buttons)[4]) {
+  const float button_top = card.bottom - 34.0F;
+  const float width = card.right - card.left;
+  const float button_width = (width - 24.0F - 3.0F * 6.0F) / 4.0F;
+  for (std::size_t index = 0; index < 4; ++index) {
+    const float button_left = card.left + 12.0F +
+                              static_cast<float>(index) * (button_width + 6.0F);
+    buttons[index] = D2D1::RectF(button_left, button_top, button_left + button_width,
+                                 button_top + 22.0F);
+  }
+}
 
 [[nodiscard]] bool popover_geometry(const App& app, D2D1_SIZE_F size, PopoverGeometry& out) {
   if (app.popover_body < 0) {
@@ -1930,6 +1982,10 @@ struct PopoverGeometry final {
   const D2D1_RECT_F map = map_rect(size, log_panel_height(app, size));
   constexpr float kCardWidth = 276.0F;
   constexpr float kCardHeight = 150.0F;
+  out.actions = card_has_actions(app);
+  // The certification card ends below its last fact row instead of leaving room
+  // for buttons that are not there (owner request).
+  const float card_height = out.actions ? kCardHeight : kCardHeight - 44.0F;
   // Right of the node where it fits, else left, and always inside the map.
   float left = anchor.right + 14.0F;
   if (left + kCardWidth > map.right - 12.0F) {
@@ -1937,18 +1993,107 @@ struct PopoverGeometry final {
   }
   left = std::clamp(left, map.left + 12.0F, std::max(map.left + 12.0F, map.right - 12.0F - kCardWidth));
   float top = std::clamp(anchor.top - 24.0F, map.top + 12.0F,
-                         std::max(map.top + 12.0F, map.bottom - 12.0F - kCardHeight));
-  out.card = D2D1::RectF(left, top, left + kCardWidth, top + kCardHeight);
-
-  const float button_top = out.card.bottom - 34.0F;
-  const float button_width = (kCardWidth - 24.0F - 3.0F * 6.0F) / 4.0F;
-  for (std::size_t index = 0; index < 4; ++index) {
-    const float button_left = out.card.left + 12.0F +
-                              static_cast<float>(index) * (button_width + 6.0F);
-    out.buttons[index] = D2D1::RectF(button_left, button_top, button_left + button_width,
-                                     button_top + 22.0F);
+                         std::max(map.top + 12.0F, map.bottom - 12.0F - card_height));
+  out.card = D2D1::RectF(left, top, left + kCardWidth, top + card_height);
+  if (!out.actions) {
+    return true;
   }
+
+  fill_card_buttons(out.card, out.buttons);
   return true;
+}
+
+/// One rule for all four card actions: `Browse` is always available, `Start` only
+/// while the module is stopped, and `Stop`/`Hide` only once it is running (owner
+/// request). Paint, hover, and click all read it, so a greyed button is inert.
+[[nodiscard]] bool card_button_enabled(const App& app, int body_id, NodeAction action) {
+  if (action == NodeAction::browse) {
+    return true;
+  }
+  const auto state = app.modules.find(body_id);
+  const bool running = state != app.modules.end() && state->second.running;
+  return action == NodeAction::start ? !running : running;
+}
+
+/// Paints one card's four actions from the shared enable rule.
+void draw_card_buttons(App& app, ID2D1RenderTarget& target, const D2D1_RECT_F (&buttons)[4],
+                       const std::wstring (&labels)[4], int body_id, int hot) {
+  for (std::size_t index = 0; index < 4; ++index) {
+    const auto action = static_cast<NodeAction>(index);
+    const bool enabled = card_button_enabled(app, body_id, action);
+    const bool lifted = enabled && hot == static_cast<int>(index);
+    app.solid->SetColor(lifted ? rgb(palette(app).accent) : rgb(palette(app).chip_fill));
+    target.FillRoundedRectangle(D2D1::RoundedRect(buttons[index], 3.0F, 3.0F), app.solid.Get());
+    app.solid->SetColor(!enabled ? rgb(palette(app).faint)
+                                 : (lifted ? rgb(palette(app).on_accent)
+                                           : rgb(palette(app).text)));
+    draw_text(target, labels[index], app.fmt_button.Get(), buttons[index], app.solid.Get());
+  }
+}
+
+/// SMC is not a graph node, so its card is anchored to the action pill that
+/// opened it rather than to a map node. `actions` doubles as the open flag.
+[[nodiscard]] PopoverGeometry smc_card_geometry(const App& app, D2D1_SIZE_F size) {
+  PopoverGeometry out;
+  if (!app.smc_card_open) {
+    return out;
+  }
+  const D2D1_RECT_F map = map_rect(size, log_panel_height(app, size));
+  constexpr float kCardWidth = 276.0F;
+  constexpr float kCardHeight = 150.0F;
+  const ActionRow row = action_row(app, size);
+  const float left = std::clamp(row.smc.right + 12.0F, map.left + 12.0F,
+                                std::max(map.left + 12.0F, map.right - 12.0F - kCardWidth));
+  const float top = std::clamp(row.smc.top - 10.0F, map.top + 12.0F,
+                               std::max(map.top + 12.0F, map.bottom - 12.0F - kCardHeight));
+  out.card = D2D1::RectF(left, top, left + kCardWidth, top + kCardHeight);
+  out.actions = true;
+  fill_card_buttons(out.card, out.buttons);
+  return out;
+}
+
+void draw_smc_card(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
+  const PopoverGeometry geometry = smc_card_geometry(app, size);
+  if (!geometry.actions) {
+    return;
+  }
+  app.solid->SetColor(rgb(palette(app).card_raised, 0.98F));
+  target.FillRoundedRectangle(D2D1::RoundedRect(geometry.card, 6.0F, 6.0F), app.solid.Get());
+  app.solid->SetColor(rgb(palette(app).border_strong));
+  target.DrawRoundedRectangle(D2D1::RoundedRect(geometry.card, 6.0F, 6.0F), app.solid.Get(), 1.0F);
+
+  const float left = geometry.card.left + 12.0F;
+  const float right = geometry.card.right - 12.0F;
+  float y = geometry.card.top + 8.0F;
+  app.solid->SetColor(rgb(palette(app).accent_text));
+  draw_text(target, L"SMC", app.fmt_log_header.Get(),
+            D2D1::RectF(left, y, right, y + 18.0F), app.solid.Get());
+  y += 20.0F;
+
+  load_module_overrides(app);
+  const auto override = app.module_paths.find("SMC");
+  const std::wstring directory = executable_directory();
+  const std::wstring path =
+      override != app.module_paths.end() && !override->second.empty()
+          ? override->second
+          : (directory.empty() ? L"SMC.exe" : directory + L"\\SMC.exe");
+  const auto state = app.modules.find(kSmcBodyId);
+  const bool running = state != app.modules.end() && state->second.running;
+  const std::wstring rows[3] = {
+      path,
+      L"module SMC  \x00B7  external tool",
+      running ? L"running, pid " + std::to_wstring(state->second.pid) : L"not started here",
+  };
+  app.solid->SetColor(rgb(palette(app).muted));
+  for (const std::wstring& row : rows) {
+    draw_text(target, row, app.fmt_log_text.Get(), D2D1::RectF(left, y, right, y + 17.0F),
+              app.solid.Get());
+    y += 18.0F;
+  }
+
+  const std::wstring labels[4] = {L"Browse", L"Start", L"Stop",
+                                  node_windows_hidden(app, kSmcBodyId) ? L"Unhide" : L"Hide"};
+  draw_card_buttons(app, target, geometry.buttons, labels, kSmcBodyId, app.smc_card_hot);
 }
 
 void draw_popover(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
@@ -1993,15 +2138,11 @@ void draw_popover(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     y += 18.0F;
   }
 
-  const wchar_t* labels[4] = {L"Browse", L"Start", L"Stop", L"Hide"};
-  for (std::size_t index = 0; index < 4; ++index) {
-    const bool hot = app.popover_hot == static_cast<int>(index);
-    app.solid->SetColor(hot ? rgb(palette(app).accent) : rgb(palette(app).chip_fill));
-    target.FillRoundedRectangle(D2D1::RoundedRect(geometry.buttons[index], 3.0F, 3.0F),
-                                app.solid.Get());
-    app.solid->SetColor(hot ? rgb(palette(app).on_accent) : rgb(palette(app).text));
-    draw_text(target, labels[index], app.fmt_button.Get(), geometry.buttons[index],
-              app.solid.Get());
+  if (geometry.actions) {
+    const std::wstring labels[4] = {
+        L"Browse", L"Start", L"Stop",
+        node_windows_hidden(app, app.popover_body) ? L"Unhide" : L"Hide"};
+    draw_card_buttons(app, target, geometry.buttons, labels, app.popover_body, app.popover_hot);
   }
 }
 
@@ -2165,7 +2306,7 @@ void draw_notice(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
 }
 
 /// Scroll offset a press at `y` inside the track asks for, keeping the thumb's
-/// centre under the pointer.
+/// centre under the pointer. The bottom of the track is offset zero (newest).
 [[nodiscard]] float log_scroll_for_pointer(const D2D1_RECT_F& track, float y, float limit) {
   const float view = track.bottom - track.top;
   if (limit <= 0.0F || view <= 0.0F) {
@@ -2177,7 +2318,7 @@ void draw_notice(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     return 0.0F;
   }
   const float relative = y - track.top - thumb * 0.5F;
-  return std::clamp(limit * relative / travel, 0.0F, limit);
+  return std::clamp(limit * (travel - relative) / travel, 0.0F, limit);
 }
 
 void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
@@ -2249,8 +2390,8 @@ void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   app.solid->SetColor(rgb(palette(app).muted));
   const wchar_t* filter_text =
       app.log_filter == 1 ? L"Notifications" : app.log_filter == 2 ? L"Warnings" : L"All types";
-  draw_text(target, filter_text, app.fmt_log_text.Get(),
-            D2D1::RectF(filter.left + 7.0F, filter.top, filter.right - 7.0F, filter.bottom),
+  draw_text(target, filter_text, app.fmt_button.Get(),
+            D2D1::RectF(filter.left + 4.0F, filter.top, filter.right - 4.0F, filter.bottom),
             app.solid.Get());
 
   // Column header.
@@ -2267,16 +2408,18 @@ void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
             D2D1::RectF(size.width - 240.0F, header_top, size.width - 14.0F, header_top + 20.0F),
             app.solid.Get());
 
-  // Rows scroll inside their band: the offset is how far the operator has moved
-  // away from the newest entry, and the bar below reports where that is.
+  // Rows scroll inside their band. The log is stored newest-first, so walking it
+  // backwards puts the oldest line at the top and the newest at the bottom; the
+  // offset measures how far the view has moved up from the newest line.
   const D2D1_RECT_F rows_area = log_rows_rect(size, log_height);
   const float limit = log_scroll_limit(app, size);
   app.log_scroll = std::clamp(app.log_scroll, 0.0F, limit);
+  const float total = static_cast<float>(log_visible_count(app)) * kLogRowHeight;
 
   target.PushAxisAlignedClip(rows_area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-  float y = rows_area.top - app.log_scroll;
-  for (const LogEntry& entry : app.log) {
-    if (!log_visible(app, entry)) {
+  float y = rows_area.bottom - total + app.log_scroll;
+  for (auto entry = app.log.rbegin(); entry != app.log.rend(); ++entry) {
+    if (!log_visible(app, *entry)) {
       continue;
     }
     if (y + kLogRowHeight < rows_area.top) {
@@ -2286,17 +2429,17 @@ void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     if (y > rows_area.bottom) {
       break;
     }
-    app.solid->SetColor(entry.warning ? rgb(palette(app).warning) : rgb(palette(app).accent));
+    app.solid->SetColor(entry->warning ? rgb(palette(app).warning) : rgb(palette(app).accent));
     target.FillEllipse(D2D1::Ellipse(D2D1::Point2F(20.0F, y + 9.0F), 3.0F, 3.0F),
                        app.solid.Get());
     app.solid->SetColor(rgb(palette(app).muted));
-    draw_text(target, entry.warning ? L"warn" : L"notify", app.fmt_log_text.Get(),
+    draw_text(target, entry->warning ? L"warn" : L"notify", app.fmt_log_text.Get(),
               D2D1::RectF(30.0F, y, 92.0F, y + 18.0F), app.solid.Get());
     app.solid->SetColor(rgb(palette(app).text));
-    draw_text(target, entry.text, app.fmt_log_text.Get(),
+    draw_text(target, entry->text, app.fmt_log_text.Get(),
               D2D1::RectF(100.0F, y, size.width - 250.0F, y + 18.0F), app.solid.Get());
     app.solid->SetColor(rgb(palette(app).faint));
-    draw_text(target, stamp_text(entry.at), app.fmt_log_time.Get(),
+    draw_text(target, stamp_text(entry->at), app.fmt_log_time.Get(),
               D2D1::RectF(size.width - 240.0F, y, size.width - 14.0F, y + 18.0F),
               app.solid.Get());
     y += kLogRowHeight;
@@ -2312,7 +2455,9 @@ void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     const float view = track.bottom - track.top;
     const float thumb = log_thumb_height(view, limit);
     const float travel = view - thumb;
-    const float position = limit > 0.0F ? app.log_scroll / limit : 0.0F;
+    // Offset zero is the bottom of the list (the newest line), so the thumb
+    // starts at the bottom of the track and moves up towards older entries.
+    const float position = limit > 0.0F ? (limit - app.log_scroll) / limit : 0.0F;
     const float thumb_top = track.top + travel * position;
     app.solid->SetColor(rgb(palette(app).border_strong));
     target.FillRoundedRectangle(
@@ -2487,6 +2632,7 @@ void paint(App& app) {
     draw_action_row(app, target, size);
     draw_zoom_pill(app, target, size);
     draw_popover(app, target, size);
+    draw_smc_card(app, target, size);
     draw_notice(app, target, size);
   } else if (app.page == Page::application) {
     draw_application_page(app, target, size);
@@ -2562,16 +2708,38 @@ void centre_node(App& app, int body_id) {
   app.manual_view = true;
 }
 
-void perform_action(App& app, NodeAction action) {
-  const int body_id = app.popover_body;
-  if (body_id < 0) {
+/// The card button under the pointer, or -1. Disabled buttons are skipped so a
+/// hover never promises an action the click would refuse.
+[[nodiscard]] int card_button_at(const App& app, int body_id, const D2D1_RECT_F (&buttons)[4],
+                                 D2D1_POINT_2F cursor) {
+  for (std::size_t index = 0; index < 4; ++index) {
+    const auto action = static_cast<NodeAction>(index);
+    if (inside(cursor, buttons[index]) && card_button_enabled(app, body_id, action)) {
+      return static_cast<int>(index);
+    }
+  }
+  return -1;
+}
+
+/// Both cards close together: only one can be open, and a click on the map
+/// chrome or another page retires whichever was showing.
+void close_cards(App& app) {
+  app.popover_body = kNoBody;
+  app.popover_hot = -1;
+  app.smc_card_open = false;
+  app.smc_card_hot = -1;
+}
+
+void perform_action(App& app, int body_id, NodeAction action) {
+  if (body_id == kNoBody || !card_button_enabled(app, body_id, action)) {
     return;
   }
   switch (action) {
     case NodeAction::browse: {
       // The picker is modal and pumps messages, so it is opened after this click
       // is fully handled rather than inside it.
-      PostMessageW(app.window, kBrowseRequest, static_cast<WPARAM>(body_id), 0);
+      PostMessageW(app.window, kBrowseRequest,
+                   static_cast<WPARAM>(static_cast<std::uint32_t>(body_id)), 0);
       break;
     }
     case NodeAction::start:
@@ -2601,41 +2769,49 @@ void perform_action(App& app, NodeAction action) {
 /// One click hides every running module's windows; a second click brings back
 /// exactly the windows this window hid.
 void toggle_hide_all(App& app) {
-  app.popover_body = -1;
+  close_cards(app);
   if (!hide_or_unhide_all(app)) {
     push_log(app, true, L"No running module window to hide. A module started without a "
                         L"window has nothing to toggle.");
   }
 }
 
-/// Mouse press routing for the cluster page: popover first, then its chrome, then
-/// the nodes. Returns true when the press was consumed.
+/// Mouse press routing for the cluster page: open cards first, then the action
+/// row, then the nodes. Returns true when the press was consumed.
 [[nodiscard]] bool cluster_click(App& app, D2D1_POINT_2F cursor, D2D1_SIZE_F size) {
-  PopoverGeometry popover;
-  if (popover_geometry(app, size, popover)) {
-    if (inside(cursor, popover.card)) {
-      for (std::size_t index = 0; index < 4; ++index) {
-        if (inside(cursor, popover.buttons[index])) {
-          perform_action(app, static_cast<NodeAction>(index));
-          InvalidateRect(app.window, nullptr, FALSE);
-          return true;
-        }
-      }
-      return true;
+  const bool smc_was_open = app.smc_card_open;
+  const PopoverGeometry smc = smc_card_geometry(app, size);
+  if (smc.actions && inside(cursor, smc.card)) {
+    const int button = card_button_at(app, kSmcBodyId, smc.buttons, cursor);
+    if (button >= 0) {
+      perform_action(app, kSmcBodyId, static_cast<NodeAction>(button));
     }
-    // A click anywhere else closes the card, as a menu does.
-    app.popover_body = -1;
+    InvalidateRect(app.window, nullptr, FALSE);
+    return true;
   }
+
+  PopoverGeometry popover;
+  if (popover_geometry(app, size, popover) && inside(cursor, popover.card)) {
+    if (popover.actions) {
+      const int button = card_button_at(app, app.popover_body, popover.buttons, cursor);
+      if (button >= 0) {
+        perform_action(app, app.popover_body, static_cast<NodeAction>(button));
+      }
+    }
+    InvalidateRect(app.window, nullptr, FALSE);
+    return true;
+  }
+
+  // A press outside both cards closes them, as a menu does.
+  close_cards(app);
 
   const ActionRow row = action_row(app, size);
   if (inside(cursor, row.start_all)) {
-    app.popover_body = -1;
     start_all_modules(app);
     InvalidateRect(app.window, nullptr, FALSE);
     return true;
   }
   if (inside(cursor, row.stop_all)) {
-    app.popover_body = -1;
     stop_all_modules(app);
     InvalidateRect(app.window, nullptr, FALSE);
     return true;
@@ -2645,12 +2821,18 @@ void toggle_hide_all(App& app) {
     InvalidateRect(app.window, nullptr, FALSE);
     return true;
   }
+  if (inside(cursor, row.smc)) {
+    // The pill is the card's switch: a second press closes it, the same way a
+    // click outside the card does.
+    app.smc_card_open = !smc_was_open;
+    InvalidateRect(app.window, nullptr, FALSE);
+    return true;
+  }
 
   const int body = hit_test(app, cursor);
   if (body >= 0) {
     app.selected_body = body;
     app.popover_body = body;
-    app.popover_hot = -1;
     InvalidateRect(app.window, nullptr, FALSE);
     return true;
   }
@@ -2699,7 +2881,7 @@ void toggle_theme(App& app) {
   }
   if (next != app.page) {
     app.page = next;
-    app.popover_body = -1;
+    close_cards(app);
     app.log_search_focused = false;
     InvalidateRect(app.window, nullptr, FALSE);
   }
@@ -2836,7 +3018,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       return 0;
     case kBrowseRequest:
       if (app != nullptr) {
-        browse_module(*app, static_cast<int>(wparam));
+        // SMC uses a negative key, so widen through the signed 32-bit type
+        // instead of letting an unsigned WPARAM become a large positive int.
+        browse_module(*app, static_cast<int>(static_cast<std::int32_t>(wparam)));
         InvalidateRect(window, nullptr, FALSE);
       }
       return 0;
@@ -3014,25 +3198,30 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         const D2D1_SIZE_F size = client_size(*app);
         PopoverGeometry popover;
         int hot = -1;
-        if (popover_geometry(*app, size, popover) && inside(cursor, popover.card)) {
-          for (std::size_t index = 0; index < 4; ++index) {
-            if (inside(cursor, popover.buttons[index])) {
-              hot = static_cast<int>(index);
-              break;
-            }
-          }
+        if (popover_geometry(*app, size, popover) && inside(cursor, popover.card) &&
+            popover.actions) {
+          hot = card_button_at(*app, app->popover_body, popover.buttons, cursor);
         }
         if (hot != app->popover_hot) {
           app->popover_hot = hot;
           InvalidateRect(window, nullptr, FALSE);
         }
         const bool popover_open = popover_geometry(*app, size, popover);
+        const PopoverGeometry smc = smc_card_geometry(*app, size);
+        int smc_hot = -1;
+        if (smc.actions && inside(cursor, smc.card)) {
+          smc_hot = card_button_at(*app, kSmcBodyId, smc.buttons, cursor);
+        }
+        if (smc_hot != app->smc_card_hot) {
+          app->smc_card_hot = smc_hot;
+          InvalidateRect(window, nullptr, FALSE);
+        }
         const int pill = popover_open ? -1 : action_pill_at(*app, action_row(*app, size), cursor);
         if (pill != app->action_hot) {
           app->action_hot = pill;
           InvalidateRect(window, nullptr, FALSE);
         }
-        const int body = popover_open ? -1 : hit_test(*app, cursor);
+        const int body = (popover_open || smc.actions) ? -1 : hit_test(*app, cursor);
         if (body != app->hover_body) {
           app->hover_body = body;
           InvalidateRect(window, nullptr, FALSE);
@@ -3053,10 +3242,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     case WM_MOUSELEAVE:
       if (app != nullptr) {
         app->tracking_mouse = false;
-        if (app->hover_body != -1 || app->action_hot != -1 || app->tab_hot != -1) {
+        if (app->hover_body != -1 || app->action_hot != -1 || app->tab_hot != -1 ||
+            app->smc_card_hot != -1) {
           app->hover_body = -1;
           app->action_hot = -1;
           app->tab_hot = -1;
+          app->smc_card_hot = -1;
           InvalidateRect(window, nullptr, FALSE);
         }
       }
@@ -3179,8 +3370,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         if (cursor.y >= size.height - log_panel_height(*app, size)) {
           const float limit = log_scroll_limit(*app, size);
           if (limit > 0.0F) {
+            // Wheel up (positive delta) moves towards older lines above.
             app->log_scroll =
-                std::clamp(app->log_scroll - static_cast<float>(delta) / 120.0F *
+                std::clamp(app->log_scroll + static_cast<float>(delta) / 120.0F *
                                                (kLogRowHeight * 3.0F),
                            0.0F, limit);
             InvalidateRect(window, nullptr, FALSE);
@@ -3241,8 +3433,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           return 0;
         }
         if (wparam == VK_ESCAPE) {
-          if (app->popover_body >= 0) {
-            app->popover_body = -1;
+          if (app->smc_card_open || app->popover_body >= 0) {
+            close_cards(*app);
             InvalidateRect(window, nullptr, FALSE);
             return 0;
           }
