@@ -8,6 +8,7 @@
 #include "common/redact.hpp"
 
 #include <commdlg.h>
+#include <tlhelp32.h>
 #include <d2d1.h>
 #include <d2d1helper.h>
 #include <dwmapi.h>
@@ -179,9 +180,12 @@ struct LogEntry final {
 };
 
 /// What the dashboard knows about one map node beyond the certification graph:
-/// the process it launched, if any.
+/// the process behind it, launched here or adopted from outside the cluster.
 struct ModuleState final {
   bool running = false;
+  /// False when the dashboard adopted a process it did not launch. Such a state
+  /// has no owned handle, so shutdown never terminates it.
+  bool owned = true;
   unsigned long pid = 0;
   HANDLE process = nullptr;
   std::wstring executable;
@@ -716,6 +720,18 @@ void clear_notice(App& app) {
   return std::to_wstring(node->body_id) + L"-" + widen(node->module);
 }
 
+/// One line for the status row of either card. An adopted process is still
+/// running, but the wording keeps it distinct from one this window launched.
+[[nodiscard]] std::wstring run_state_text(const App& app, int body_id) {
+  const auto state = app.modules.find(body_id);
+  if (state == app.modules.end() || !state->second.running) {
+    return L"not started here";
+  }
+  const std::wstring prefix = state->second.owned ? L"running, pid " :
+                                                    L"running outside cluster, pid ";
+  return prefix + std::to_wstring(state->second.pid);
+}
+
 /// Directory of the running executable, without a trailing separator.
 [[nodiscard]] std::wstring executable_directory() {
   std::wstring path(MAX_PATH, L'\0');
@@ -1068,22 +1084,39 @@ void browse_module(App& app, int body_id) {
   state.process = process.hProcess;
   state.pid = process.dwProcessId;
   state.running = true;
+  state.owned = true;
   state.executable = executable;
   push_log(app, false, L"Started " + label + L" (pid " + std::to_wstring(state.pid) + L").");
   return true;
 }
 
-/// Ends a process this window started. Returns false when it started none.
+/// Ends the process behind a card, whether this window launched it or adopted
+/// it from outside the cluster. Returns false when there was nothing to stop.
 [[nodiscard]] bool stop_module(App& app, int body_id) {
   ModuleState& state = app.modules[body_id];
   const std::wstring label = node_label(app, body_id);
-  if (!state.running || state.process == nullptr) {
-    push_log(app, false, L"Stop " + label + L": this window did not start it.");
+  if (!state.running || state.pid == 0) {
+    push_log(app, false, L"Stop " + label + L": no process to stop.");
     return false;
   }
-  TerminateProcess(state.process, 0);
-  CloseHandle(state.process);
-  state.process = nullptr;
+  HANDLE handle = state.process;
+  const bool borrowed = handle == nullptr;
+  if (borrowed) {
+    handle = OpenProcess(PROCESS_TERMINATE, FALSE, static_cast<DWORD>(state.pid));
+    if (handle == nullptr) {
+      push_log(app, true, L"Stop " + label + L": cannot open pid " +
+                              std::to_wstring(state.pid) + L", error " +
+                              std::to_wstring(GetLastError()) + L".");
+      return false;
+    }
+  }
+  TerminateProcess(handle, 0);
+  if (borrowed) {
+    CloseHandle(handle);
+  } else {
+    CloseHandle(state.process);
+    state.process = nullptr;
+  }
   state.running = false;
   state.pid = 0;
   app.hidden_windows.erase(body_id);
@@ -1332,24 +1365,181 @@ void stop_all_modules(App& app) {
   push_log(app, false, L"Stop all: " + std::to_wstring(stopped) + L" stopped.");
 }
 
-/// Notices modules that exited on their own so the map dots stop lying.
+[[nodiscard]] bool is_certification_module(std::string_view module) noexcept;
+
+struct ProcessInfo final {
+  DWORD pid = 0;
+  std::wstring name;
+};
+
+[[nodiscard]] std::vector<ProcessInfo> process_snapshot() {
+  std::vector<ProcessInfo> result;
+  const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) {
+    return result;
+  }
+  PROCESSENTRY32W entry{};
+  entry.dwSize = sizeof(entry);
+  if (Process32FirstW(snapshot, &entry)) {
+    do {
+      result.push_back({entry.th32ProcessID, entry.szExeFile});
+    } while (Process32NextW(snapshot, &entry));
+  }
+  CloseHandle(snapshot);
+  return result;
+}
+
+[[nodiscard]] bool same_text(std::wstring_view left, std::wstring_view right) {
+  if (left.size() != right.size()) {
+    return false;
+  }
+  for (std::size_t index = 0; index < left.size(); ++index) {
+    if (std::towlower(left[index]) != std::towlower(right[index])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] std::wstring file_name(std::wstring_view path) {
+  const std::size_t slash = path.find_last_of(L"\\/");
+  return slash == std::wstring_view::npos ? std::wstring(path)
+                                          : std::wstring(path.substr(slash + 1));
+}
+
+[[nodiscard]] std::wstring process_image_path(DWORD pid) {
+  const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (process == nullptr) {
+    return {};
+  }
+  DWORD size = 32768;
+  std::wstring buffer(size, L'\0');
+  const BOOL queried = QueryFullProcessImageNameW(process, 0, buffer.data(), &size);
+  CloseHandle(process);
+  if (queried == FALSE) {
+    return {};
+  }
+  buffer.resize(size);
+  return buffer;
+}
+
+/// The image names a card may adopt: `<module>.exe`, plus the browsed override
+/// whose full path is confirmed before an unrelated same-name process counts.
+struct ModuleImages final {
+  std::wstring default_name;
+  std::wstring override_name;
+  std::wstring override_path;
+};
+
+[[nodiscard]] ModuleImages module_images(const App& app, int body_id) {
+  const replace::gui::ClusterNode* node = snapshot_node(app, body_id);
+  const std::string module =
+      body_id == kSmcBodyId ? "SMC" : (node == nullptr ? std::string{} : node->module);
+  ModuleImages images;
+  if (module.empty() || (body_id != kSmcBodyId && is_certification_module(module))) {
+    return images;
+  }
+  images.default_name = widen(module) + L".exe";
+  const auto override = app.module_paths.find(module);
+  if (override != app.module_paths.end() && !override->second.empty()) {
+    images.override_path = override->second;
+    images.override_name = file_name(images.override_path);
+  }
+  return images;
+}
+
+[[nodiscard]] bool image_matches(const ProcessInfo& process, const ModuleImages& images) {
+  if (same_text(process.name, images.default_name)) {
+    return true;
+  }
+  return !images.override_name.empty() &&
+         same_text(process.name, images.override_name) &&
+         same_text(process_image_path(process.pid), images.override_path);
+}
+
+[[nodiscard]] DWORD external_pid_for(const App& app, int body_id,
+                                     const std::vector<ProcessInfo>& processes) {
+  const ModuleImages images = module_images(app, body_id);
+  if (images.default_name.empty()) {
+    return 0;
+  }
+  DWORD newest = 0;
+  for (const ProcessInfo& process : processes) {
+    // Several copies of a module can run at once. Prefer the newest pid: that is
+    // the one the operator just opened outside the cluster.
+    if (process.pid != GetCurrentProcessId() && process.pid > newest &&
+        image_matches(process, images)) {
+      newest = process.pid;
+    }
+  }
+  return newest;
+}
+
+[[nodiscard]] bool external_still_running(const App& app, int body_id, DWORD pid,
+                                          const std::vector<ProcessInfo>& processes) {
+  const ModuleImages images = module_images(app, body_id);
+  for (const ProcessInfo& process : processes) {
+    if (process.pid == pid && image_matches(process, images)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Keeps both kinds of module state honest: owned handles are waited on, while
+/// adopted processes are checked against the process list, then adopted for any
+/// card that was still reporting "not started here".
 void poll_modules(App& app) {
+  const std::vector<ProcessInfo> processes = process_snapshot();
   for (auto& [body_id, state] : app.modules) {
-    if (state.process == nullptr) {
+    if (state.owned && state.process != nullptr) {
+      if (WaitForSingleObject(state.process, 0) != WAIT_OBJECT_0) {
+        continue;
+      }
+      DWORD exit_code = 0;
+      GetExitCodeProcess(state.process, &exit_code);
+      CloseHandle(state.process);
+      state.process = nullptr;
+      state.running = false;
+      state.pid = 0;
+      app.hidden_windows.erase(body_id);
+      push_log(app, true, node_label(app, body_id) + L" exited (code " +
+                               std::to_wstring(exit_code) + L").");
+    } else if (!state.owned && state.pid != 0 &&
+               !external_still_running(app, body_id, state.pid, processes)) {
+      state.running = false;
+      state.pid = 0;
+      app.hidden_windows.erase(body_id);
+      push_log(app, false, node_label(app, body_id) + L" is no longer running.");
+    }
+  }
+
+  load_module_overrides(app);
+  std::vector<int> bodies;
+  for (const replace::gui::ClusterNode& node : app.snapshot.nodes) {
+    if (!is_certification_module(node.module)) {
+      bodies.push_back(node.body_id);
+    }
+  }
+  bodies.push_back(kSmcBodyId);
+  for (const int body_id : bodies) {
+    const auto tracked = app.modules.find(body_id);
+    if (tracked != app.modules.end() && (tracked->second.running || tracked->second.pid != 0)) {
       continue;
     }
-    if (WaitForSingleObject(state.process, 0) != WAIT_OBJECT_0) {
+    const DWORD pid = external_pid_for(app, body_id, processes);
+    if (pid == 0) {
       continue;
     }
-    DWORD exit_code = 0;
-    GetExitCodeProcess(state.process, &exit_code);
-    CloseHandle(state.process);
+    ModuleState& state = app.modules[body_id];
+    state.owned = false;
+    state.running = true;
+    state.pid = pid;
     state.process = nullptr;
-    state.running = false;
-    state.pid = 0;
-    app.hidden_windows.erase(body_id);
-    push_log(app, true, node_label(app, body_id) + L" exited (code " +
-                            std::to_wstring(exit_code) + L").");
+    state.executable.clear();
+    push_log(app, false, L"Found " + node_label(app, body_id) +
+                             L" running outside the cluster (pid " +
+                             std::to_wstring(pid) + L").");
   }
 }
 
@@ -2077,12 +2267,10 @@ void draw_smc_card(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
       override != app.module_paths.end() && !override->second.empty()
           ? override->second
           : (directory.empty() ? L"SMC.exe" : directory + L"\\SMC.exe");
-  const auto state = app.modules.find(kSmcBodyId);
-  const bool running = state != app.modules.end() && state->second.running;
   const std::wstring rows[3] = {
       path,
       L"module SMC  \x00B7  external tool",
-      running ? L"running, pid " + std::to_wstring(state->second.pid) : L"not started here",
+      run_state_text(app, kSmcBodyId),
   };
   app.solid->SetColor(rgb(palette(app).muted));
   for (const std::wstring& row : rows) {
@@ -2118,8 +2306,6 @@ void draw_popover(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
             D2D1::RectF(left, y, right, y + 18.0F), app.solid.Get());
   y += 20.0F;
 
-  const auto state = app.modules.find(app.popover_body);
-  const bool running = state != app.modules.end() && state->second.running;
   std::wstring machine = node->machine.empty() ? L"unassigned machine" : widen(node->machine);
   if (node->port > 0) {
     machine += L" :" + std::to_wstring(node->port);
@@ -2129,7 +2315,7 @@ void draw_popover(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
       L"module " + std::to_wstring(node->module_id) + L"  \x00B7  " +
           (node->shard.empty() ? L"-" : widen(node->shard)) + L" / " +
           (node->division.empty() ? L"-" : widen(node->division)),
-      running ? L"running, pid " + std::to_wstring(state->second.pid) : L"not started here",
+      run_state_text(app, app.popover_body),
   };
   app.solid->SetColor(rgb(palette(app).muted));
   for (const std::wstring& row : rows) {

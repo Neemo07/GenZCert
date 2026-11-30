@@ -70,7 +70,9 @@ Click a node for its machine, module, shard, and division. The Certification
 node's card shows only those facts; every other module's card also offers
 `Browse`, `Start`, `Stop`, and `Hide` (which reads `Unhide` once its windows are
 hidden). `Start` is greyed out while that module runs; `Stop` and `Hide` are
-greyed out until it runs. `Browse` remembers the
+greyed out until it runs. A module opened outside the cluster is picked up on the
+next tick: its monitor lights, the card reports `running outside cluster`, and
+`Stop`/`Hide` control that process. `Browse` remembers the
 executable per module in `Config/Modules.json`; `Start all` launches the cluster
 in body-id order, one module every three seconds, and lays the windows out in a
 grid. The map's action row also has `Open SMC.exe`, which opens an SMC card with
