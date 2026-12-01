@@ -5,6 +5,7 @@
 #include "editor/editor_model.hpp"
 
 #include "common/log.hpp"
+#include "common/version.hpp"
 
 #include <windows.h>
 
@@ -28,7 +29,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
 
   replace::editor::EditorOptions options;
   options.config_path = replace::editor::config_path();
-  options.version = "GenZCert 0.1.0";
+  options.version = std::string(replace::common::kVersion);
 
   // `run_editor` fills the form from this path before the window opens, so the
   // first frame already shows the operator's values.

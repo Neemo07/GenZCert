@@ -20,7 +20,8 @@ C# server, so the compatibility surfaces are fixed: packet framing, packet
 ordering, wire strings, opcodes, and the SQL the server issues. The recorded
 golden fixtures in `tests/golden/` are the parity oracle.
 
-The port is complete through Phase 7 of 8; the release gate has passed.
+The port is complete through Phase 7 of 8; the release gate has passed. The
+current build is version `1.2.0`, and both window titles show it.
 
 | Binary | What it does |
 | --- | --- |

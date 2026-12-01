@@ -6,6 +6,7 @@
 
 #include "common/config/json.hpp"
 #include "common/redact.hpp"
+#include "common/version.hpp"
 
 #include <commdlg.h>
 #include <tlhelp32.h>
@@ -48,7 +49,6 @@ using replace::gui::LayoutNode;
 using replace::gui::TopologySource;
 
 constexpr wchar_t kWindowClass[] = L"GenZCertClusterDashboard";
-constexpr wchar_t kWindowTitle[] = L"GenZCert \x2014 Certification cluster";
 constexpr UINT kSnapshotReady = WM_APP + 1;
 constexpr UINT kLogLine = WM_APP + 2;
 constexpr UINT kBrowseRequest = WM_APP + 3;
@@ -423,6 +423,12 @@ constexpr Palette kLightPalette{
   std::wstring result(static_cast<std::size_t>(length), L'\0');
   MultiByteToWideChar(CP_ACP, 0, text.data(), static_cast<int>(text.size()), result.data(), length);
   return result;
+}
+
+/// The window title names the build, so a screenshot or a support thread can say
+/// which release it came from without opening the `Application` tab.
+[[nodiscard]] std::wstring window_title() {
+  return L"GenZCert " + widen(replace::common::kVersion);
 }
 
 /// Height of the log panel right now: the height the operator chose, clamped so
@@ -3688,7 +3694,7 @@ int replace::gui::run_dashboard(HINSTANCE instance, int show_command, DashboardO
   const float initial_scale =
       (system_dpi == 0 ? 96.0F : static_cast<float>(system_dpi)) / 96.0F;
   app.window =
-      CreateWindowExW(0, kWindowClass, kWindowTitle, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+      CreateWindowExW(0, kWindowClass, window_title().c_str(), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
                       CW_USEDEFAULT, static_cast<int>(1440.0F * initial_scale),
                       static_cast<int>(900.0F * initial_scale), nullptr, nullptr, instance, &app);
   if (app.window == nullptr) {

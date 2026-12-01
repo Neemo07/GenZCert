@@ -4,6 +4,7 @@
 #include "common/db/certification_loader.hpp"
 #include "common/log.hpp"
 #include "common/models/certification.hpp"
+#include "common/version.hpp"
 #include "gui/cluster_layout.hpp"
 #include "gui/cluster_source.hpp"
 #include "gui/dashboard.hpp"
@@ -25,7 +26,6 @@
 namespace {
 
 constexpr char kModuleName[] = "Certification";
-constexpr char kVersion[] = "0.1.0";
 
 /// How often the tick thread republishes the map. The window refreshes on its own
 /// slower schedule; this only bounds how stale a snapshot can be.
@@ -176,12 +176,16 @@ void run_tick_loop(replace::certification::CertificationServer& server,
     replace::gui::publish_log_line(warning, text);
   });
 
-  logger.info(std::string("GenZCert ") + kVersion + " starting");
+  logger.info(std::string("GenZCert ") + std::string(replace::common::kVersion) + " starting");
 
   const std::filesystem::path config_path =
       std::filesystem::current_path() / "Config" / (std::string(kModuleName) + ".json");
 
   replace::gui::DashboardOptions options;
+  // The build version belongs to the window, not to a successful startup: the
+  // title and the `Application` tab must name this release even when the run
+  // stops early on a configuration or database error.
+  options.version = std::string(replace::common::kVersion);
   replace::common::config::CertificationConfig config;
   try {
     config = replace::common::config::load_config(config_path);
@@ -233,7 +237,6 @@ void run_tick_loop(replace::certification::CertificationServer& server,
 
   // Facts for the Application tab. The connection string is deliberately absent:
   // it carries credentials, and the window is a screenshot surface.
-  options.version = kVersion;
   // `Reload` (and F5): the tick thread re-reads the configuration file and the
   // database. It runs there because that thread is the only one that touches the
   // manager, and the reload replaces its rows in place.

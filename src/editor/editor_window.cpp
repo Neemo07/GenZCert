@@ -8,6 +8,7 @@
 #include "common/config/certification_config.hpp"
 #include "common/db/connection_string.hpp"
 #include "common/db/odbc.hpp"
+#include "common/version.hpp"
 
 #include <d2d1.h>
 #include <d2d1helper.h>
@@ -42,7 +43,6 @@ using replace::editor::FormError;
 using replace::editor::kFieldCount;
 
 constexpr wchar_t kWindowClass[] = L"GenZCertConfigEditorWindow";
-constexpr wchar_t kWindowTitle[] = L"GenZCert \x2014 Configuration";
 constexpr UINT_PTR kCaretTimer = 1;
 /// Polls whether `GenZCert.exe` is running, so the header button can read
 /// `Start` or `Restart` without enumerating processes inside the paint.
@@ -375,6 +375,12 @@ void close_row_form(App& app, bool cancel);
   std::wstring result(static_cast<std::size_t>(length), L'\0');
   MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(), length);
   return result;
+}
+
+/// The window title names the build, so a screenshot of the editor can be dated
+/// against a release without opening the dashboard's `Application` tab.
+[[nodiscard]] std::wstring window_title() {
+  return L"GenZCert " + widen_utf8(replace::common::kVersion) + L" \x2014 Configuration";
 }
 
 [[nodiscard]] std::string narrow_utf8(std::wstring_view text) {
@@ -4758,7 +4764,7 @@ int replace::editor::run_editor(HINSTANCE instance, int show_command, EditorOpti
   const UINT system_dpi = GetDpiForSystem();
   const float initial_scale =
       (system_dpi == 0 ? 96.0F : static_cast<float>(system_dpi)) / 96.0F;
-  app.window = CreateWindowExW(0, kWindowClass, kWindowTitle, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+  app.window = CreateWindowExW(0, kWindowClass, window_title().c_str(), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
                                CW_USEDEFAULT, static_cast<int>(1120.0F * initial_scale),
                                static_cast<int>(780.0F * initial_scale), nullptr, nullptr, instance,
                                &app);
