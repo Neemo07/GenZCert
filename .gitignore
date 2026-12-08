@@ -306,3 +306,6 @@ $RECYCLE.BIN/
 /build/
 /logs/
 /Config/
+# Keep the source sample tracked; this is case-insensitive on Windows.
+!/config/
+!/config/Certification.json
