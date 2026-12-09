@@ -50,10 +50,11 @@ constexpr std::string_view kContentSql = "SELECT nID, szName FROM Content";
 constexpr std::string_view kDivisionSql = "SELECT nID, szName, szDBConfig FROM Division";
 constexpr std::string_view kFarmSql = "SELECT nID, nDivisionID, szName, szDBConfig FROM Farm";
 constexpr std::string_view kFarmContentSql = "SELECT nFarmID, nContentID FROM FarmContent";
-// `ShardManagerID` has no column in this schema, so the field keeps its default.
+// `nShardManagerID` is the last column, in the original order (PRD D-53).
 // `nListenerPort` is the port the body listens on, which is `BindPort` elsewhere.
 constexpr std::string_view kShardSql =
-    "SELECT nID, nFarmID, nContentID, szName, szDBConfig, szLogDBConfig, nMaxUser FROM Shard";
+    "SELECT nID, nFarmID, nContentID, szName, szDBConfig, szLogDBConfig, nMaxUser, "
+    "nShardManagerID FROM Shard";
 constexpr std::string_view kMachineSql =
     "SELECT nID, nDivisionID, szName, szPublicIP, szPrivateIP FROM ServerMachine";
 constexpr std::string_view kBodySql =
@@ -133,7 +134,7 @@ CertificationData load_certification_data(OdbcConnection& connection) {
       shard.db_config = read_text(*rows, 4);
       shard.log_db_config = read_text(*rows, 5);
       shard.max_user = read_max_user(*rows, 6);
-      // `ShardManagerID` has no column in this schema; it keeps its default.
+      shard.shard_manager_id = read_u16(*rows, 7);
       data.shards.push_back(std::move(shard));
     }
   }

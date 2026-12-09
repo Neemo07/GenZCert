@@ -101,8 +101,8 @@ single modal form:
 
 ## Quick start
 
-Requirements: Windows 10/11 x64, Visual Studio 2022 (MSVC v143 with the Windows
-SDK), and CMake 3.25 or newer. The MinGW preset needs MinGW-w64 and Ninja.
+Requirements: Windows 10/11 x64, Visual Studio 2026 (MSVC v145 with the Windows
+SDK), and CMake 4.2 or newer. The MinGW preset needs MinGW-w64 and Ninja.
 
 ```powershell
 # Full matrix: MSVC Debug, MSVC Release, and the MinGW portable core
@@ -280,9 +280,8 @@ approved deviations.
 - The shipped `database/SRO_CERTIFICATION.sql` names the tables its procedures
   use; a database created from an earlier copy fails with `Invalid object name`
   until the script is re-run against it.
-- `.gitignore` covers `config/`, so `config/Certification.json` is absent from a
-  fresh clone. The post-build copy and the `dist` target read it from the source
-  path, so the file must exist before either runs.
+- `config/Certification.json` is the tracked placeholder sample. Replace the
+  `CHANGE_ME` values and keep database credentials out of source control.
 
 ## Rollback
 
