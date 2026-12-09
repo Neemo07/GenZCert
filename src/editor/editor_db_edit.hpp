@@ -53,11 +53,10 @@ struct TableSpec final {
 /// editing an existing row.
 ///
 /// An update never names a key, because changing one is a delete plus an insert. An
-/// insert may name it or leave it empty: every single-column key in the shipped
-/// schema is an `IDENTITY` integer, so a box left empty takes the next identity
-/// value, and the composite `FarmContent` key has no identity to fall back on. The
-/// window's paint, hit test, key handler, and focus choice all ask this one
-/// predicate, so they cannot disagree.
+/// insert must name it: every key in the shipped schema except `FarmContent.nID` is a
+/// plain `NOT NULL` integer with no identity and no default, so a form that refused it
+/// could not add a row to those tables at all. The window's paint, hit test, key
+/// handler, and focus choice all ask this one predicate, so they cannot disagree.
 [[nodiscard]] bool row_form_locked_column(const TableSpec& spec,
                                           const std::vector<std::string>& columns,
                                           std::size_t column, bool insert);
