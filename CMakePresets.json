@@ -1,8 +1,8 @@
 {
   "version": 6,
   "cmakeMinimumRequired": {
-    "major": 4,
-    "minor": 2,
+    "major": 3,
+    "minor": 25,
     "patch": 0
   },
   "configurePresets": [
@@ -18,7 +18,17 @@
       "name": "msvc",
       "hidden": true,
       "inherits": "base",
-      "generator": "Visual Studio 18 2026",
+      "generator": "Visual Studio 17 2022",
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
+      }
+    },
+    {
+      "name": "msvc2019",
+      "hidden": true,
+      "inherits": "base",
+      "generator": "Visual Studio 16 2019",
       "architecture": {
         "value": "x64",
         "strategy": "set"
@@ -38,6 +48,26 @@
       "name": "msvc-release",
       "displayName": "MSVC x64 Release",
       "inherits": "msvc",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Release",
+        "SRO_BUILD_SERVER": "ON",
+        "SRO_WARNINGS_AS_ERRORS": "ON"
+      }
+    },
+    {
+      "name": "msvc2019-debug",
+      "displayName": "MSVC x64 Debug (VS2019)",
+      "inherits": "msvc2019",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Debug",
+        "SRO_BUILD_SERVER": "ON",
+        "SRO_WARNINGS_AS_ERRORS": "ON"
+      }
+    },
+    {
+      "name": "msvc2019-release",
+      "displayName": "MSVC x64 Release (VS2019)",
+      "inherits": "msvc2019",
       "cacheVariables": {
         "CMAKE_CONFIGURATION_TYPES": "Release",
         "SRO_BUILD_SERVER": "ON",
@@ -68,6 +98,16 @@
       "configuration": "Release"
     },
     {
+      "name": "msvc2019-debug",
+      "configurePreset": "msvc2019-debug",
+      "configuration": "Debug"
+    },
+    {
+      "name": "msvc2019-release",
+      "configurePreset": "msvc2019-release",
+      "configuration": "Release"
+    },
+    {
       "name": "mingw",
       "configurePreset": "mingw"
     }
@@ -84,6 +124,22 @@
     {
       "name": "msvc-release",
       "configurePreset": "msvc-release",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "msvc2019-debug",
+      "configurePreset": "msvc2019-debug",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "msvc2019-release",
+      "configurePreset": "msvc2019-release",
       "configuration": "Release",
       "output": {
         "outputOnFailure": true

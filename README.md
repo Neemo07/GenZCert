@@ -101,8 +101,9 @@ single modal form:
 
 ## Quick start
 
-Requirements: Windows 10/11 x64, Visual Studio 2026 (MSVC v145 with the Windows
-SDK), and CMake 4.2 or newer. The MinGW preset needs MinGW-w64 and Ninja.
+Requirements: Windows 10/11 x64, Visual Studio 2022 (MSVC v143 with the Windows
+SDK) or Visual Studio 2019 (MSVC v142; use the `msvc2019-*` presets), and CMake
+3.25 or newer. The MinGW preset needs MinGW-w64 and Ninja.
 
 ```powershell
 # Full matrix: MSVC Debug, MSVC Release, and the MinGW portable core
