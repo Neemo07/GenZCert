@@ -160,7 +160,10 @@ Field names are unchanged from the C# configuration; only the encoding is JSON:
 }
 ```
 
-- Both connection strings, `Billing.IP`, and `Billing.Port` are required.
+- Both connection strings, `Billing.IP`, and `Billing.Port` are required. The editor
+  builds each connection string from a server, a database, and a login type
+  (`Windows login`, `SQL login`, or `Remote SQL` with encryption), so none has to be
+  typed by hand (PRD D-54).
   `OdbcDriver` is optional at the root and under `Billing`; the whitelists are
   optional arrays.
 - Unknown members are ignored. Duplicate members, wrong types, comments, and
@@ -216,7 +219,12 @@ while the demo map stays up.
 and republishes the graph without a restart; the previous graph stays in service
 if the reload fails. A banner over the map explains the wait and goes when the
 server reports the result. The log panel has a search field, a type filter, and a
-drawn scroll bar.
+drawn scroll bar. Click or drag to select log lines; `Ctrl+A` selects all, `Ctrl+C`
+or the `Copy` button copies them, and a right-click offers the same (PRD D-55).
+
+`Start` and `Start all` look for each module's `<Module>.exe` next to the dashboard,
+then in the folder above it, and use `Browse` only when it is not found; the path
+found is remembered in `Config/Modules.json` (PRD D-56).
 
 ## Project layout
 
