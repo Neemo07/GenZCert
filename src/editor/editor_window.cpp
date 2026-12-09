@@ -40,6 +40,10 @@ using replace::editor::ConfigForm;
 using replace::editor::EditorOptions;
 using replace::editor::Field;
 using replace::editor::FormError;
+using replace::editor::SqlTarget;
+using replace::editor::auth_text;
+using replace::editor::is_auth_field;
+using replace::editor::is_password_field;
 using replace::editor::kFieldCount;
 
 constexpr wchar_t kWindowClass[] = L"GenZCertConfigEditorWindow";
@@ -76,11 +80,17 @@ struct FormRow final {
   bool section = false;
 };
 
-constexpr std::array<FormRow, 7> kFormRows{{
-    {Field::certification_connection_string, Field::count, false},
+constexpr std::array<FormRow, 13> kFormRows{{
+    {Field::certification_server, Field::certification_database, false},
+    {Field::certification_auth, Field::count, false},
+    {Field::certification_user, Field::certification_password, false},
+    {Field::certification_options, Field::count, false},
     {Field::odbc_driver, Field::count, false},
     {Field::billing_ip, Field::billing_port, true},
-    {Field::billing_connection_string, Field::count, false},
+    {Field::billing_server, Field::billing_database, false},
+    {Field::billing_auth, Field::count, false},
+    {Field::billing_user, Field::billing_password, false},
+    {Field::billing_options, Field::count, false},
     {Field::billing_odbc_driver, Field::count, false},
     {Field::whitelist_hosts, Field::count, true},
     {Field::whitelist_ips, Field::count, false},
@@ -428,16 +438,36 @@ void draw_text(ID2D1RenderTarget& target, std::wstring_view text, IDWriteTextFor
 
 [[nodiscard]] const wchar_t* field_label(Field field) {
   switch (field) {
-    case Field::certification_connection_string:
-      return L"Certification connection string";
+    case Field::certification_server:
+      return L"Certification SQL server";
+    case Field::certification_database:
+      return L"Certification database";
+    case Field::certification_auth:
+      return L"Certification login type";
+    case Field::certification_user:
+      return L"Certification user";
+    case Field::certification_password:
+      return L"Certification password";
+    case Field::certification_options:
+      return L"Certification extra options";
     case Field::odbc_driver:
       return L"Certification ODBC driver";
     case Field::billing_ip:
       return L"Billing IP";
     case Field::billing_port:
       return L"Billing port";
-    case Field::billing_connection_string:
-      return L"Billing connection string";
+    case Field::billing_server:
+      return L"Billing SQL server";
+    case Field::billing_database:
+      return L"Billing database";
+    case Field::billing_auth:
+      return L"Billing login type";
+    case Field::billing_user:
+      return L"Billing user";
+    case Field::billing_password:
+      return L"Billing password";
+    case Field::billing_options:
+      return L"Billing extra options";
     case Field::billing_odbc_driver:
       return L"Billing ODBC driver";
     case Field::whitelist_hosts:
@@ -455,9 +485,21 @@ void draw_text(ID2D1RenderTarget& target, std::wstring_view text, IDWriteTextFor
     case Field::odbc_driver:
     case Field::billing_odbc_driver:
       return L"auto-detect when empty";
-    case Field::certification_connection_string:
-    case Field::billing_connection_string:
-      return L"Data Source=...;Initial Catalog=...;User ID=...;Password=...";
+    case Field::certification_server:
+    case Field::billing_server:
+      return L".\\SQLEXPRESS  or  127.0.0.1  or  1.2.3.4,1433";
+    case Field::certification_database:
+    case Field::billing_database:
+      return L"database name";
+    case Field::certification_user:
+    case Field::billing_user:
+      return L"SQL login name";
+    case Field::certification_password:
+    case Field::billing_password:
+      return L"SQL login password";
+    case Field::certification_options:
+    case Field::billing_options:
+      return L"optional, Key=Value;Key=Value";
     case Field::whitelist_hosts:
       return L"localhost, silk.example \x2014 comma separated, optional";
     case Field::whitelist_ips:
@@ -466,6 +508,8 @@ void draw_text(ID2D1RenderTarget& target, std::wstring_view text, IDWriteTextFor
       return L"127.0.0.1";
     case Field::billing_port:
       return L"8080";
+    case Field::certification_auth:
+    case Field::billing_auth:
     case Field::count:
       break;
   }
@@ -1456,7 +1500,8 @@ void load_table(App& app, int index) {
 /// page starts on the server the server itself uses instead of blank.
 void seed_database_inputs(App& app) {
   const auto& entries =
-      replace::common::db::map_connection_string(app.form.certification_connection_string).entries;
+      replace::common::db::map_connection_string(app.form.connection_string(SqlTarget::certification))
+          .entries;
   for (const auto& entry : entries) {
     if (entry.key == "SERVER") {
       app.db_instance = entry.value;
@@ -2279,7 +2324,83 @@ void draw_header(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   return origin + metrics.widthIncludingTrailingWhitespace;
 }
 
+/// Which SQL block a field belongs to. Only meaningful for the block's own fields.
+[[nodiscard]] SqlTarget target_of(Field field) noexcept {
+  return static_cast<int>(field) >= static_cast<int>(Field::billing_server) &&
+                 static_cast<int>(field) <= static_cast<int>(Field::billing_options)
+             ? SqlTarget::billing
+             : SqlTarget::certification;
+}
+
+/// A Windows login carries no user or password, so those two boxes switch off
+/// instead of inviting values that would be ignored.
+[[nodiscard]] bool field_enabled(const App& app, Field field) {
+  if (field == Field::certification_user || field == Field::certification_password ||
+      field == Field::billing_user || field == Field::billing_password) {
+    return app.form.auth_mode(target_of(field)) !=
+           replace::common::db::SqlAuthMode::windows_login;
+  }
+  return true;
+}
+
+/// Fields the keyboard and the caret can reach: typed text that is switched on.
+[[nodiscard]] bool field_focusable(const App& app, Field field) {
+  return !is_auth_field(field) && field_enabled(app, field);
+}
+
+constexpr int kAuthChoiceCount = 3;
+
+[[nodiscard]] const wchar_t* auth_choice_label(int index) {
+  switch (index) {
+    case 0:
+      return L"Windows login";
+    case 1:
+      return L"SQL login (user + password)";
+    default:
+      return L"Remote SQL (IP, encrypted)";
+  }
+}
+
+[[nodiscard]] D2D1_RECT_F auth_choice_rect(const D2D1_RECT_F& box, int index) {
+  const float width = (box.right - box.left) / static_cast<float>(kAuthChoiceCount);
+  return D2D1::RectF(box.left + width * static_cast<float>(index), box.top,
+                     box.left + width * static_cast<float>(index + 1), box.bottom);
+}
+
+/// The login-type field: three connected buttons, the active one filled.
+void draw_auth_field(App& app, ID2D1RenderTarget& target, Field field, const D2D1_RECT_F& box) {
+  const int active = static_cast<int>(app.form.auth_mode(target_of(field)));
+  for (int index = 0; index < kAuthChoiceCount; ++index) {
+    const D2D1_RECT_F part = auth_choice_rect(box, index);
+    const bool on = index == active;
+    app.solid->SetColor(rgb(on ? palette(app).accent : palette(app).card));
+    target.FillRoundedRectangle(D2D1::RoundedRect(part, 5.0F, 5.0F), app.solid.Get());
+    app.solid->SetColor(rgb(on ? palette(app).accent : palette(app).border_strong));
+    target.DrawRoundedRectangle(D2D1::RoundedRect(part, 5.0F, 5.0F), app.solid.Get(), 1.0F);
+    app.solid->SetColor(rgb(on ? palette(app).on_accent : palette(app).text));
+    draw_text(target, auth_choice_label(index), app.fmt_field.Get(),
+              D2D1::RectF(part.left + 8.0F, part.top, part.right - 6.0F, part.bottom),
+              app.solid.Get());
+  }
+}
+
 void draw_field(App& app, ID2D1RenderTarget& target, Field field, const D2D1_RECT_F& box) {
+  if (is_auth_field(field)) {
+    draw_auth_field(app, target, field, box);
+    return;
+  }
+  const bool enabled = field_enabled(app, field);
+  if (!enabled) {
+    app.solid->SetColor(rgb(palette(app).disabled_fill));
+    target.FillRoundedRectangle(D2D1::RoundedRect(box, 5.0F, 5.0F), app.solid.Get());
+    app.solid->SetColor(rgb(palette(app).border));
+    target.DrawRoundedRectangle(D2D1::RoundedRect(box, 5.0F, 5.0F), app.solid.Get(), 1.0F);
+    app.solid->SetColor(rgb(palette(app).faint));
+    draw_text(target, L"not used for a Windows login", app.fmt_field.Get(),
+              D2D1::RectF(box.left + 10.0F, box.top, box.right - 10.0F, box.bottom),
+              app.solid.Get());
+    return;
+  }
   const bool focused = app.focused == field;
   const bool failed = app.error_field == field;
   const bool hot = app.hot_field == field;
@@ -2314,7 +2435,12 @@ void draw_field(App& app, ID2D1RenderTarget& target, Field field, const D2D1_REC
   const D2D1_RECT_F text_box =
       D2D1::RectF(box.left + 10.0F, box.top, box.right - 10.0F, box.bottom);
   const std::string& value = app.form.text(field);
-  const std::wstring wide = widen_utf8(value);
+  // A password shows one dot per character; the caret and the selection are
+  // measured on the dots so they line up with what is on screen.
+  std::wstring wide = widen_utf8(value);
+  if (is_password_field(field)) {
+    wide.assign(wide.size(), L'\x2022');
+  }
 
   // Selected run: painted behind the text, which is what makes the field's
   // contents visibly selectable instead of looking like a static label.
@@ -2335,8 +2461,6 @@ void draw_field(App& app, ID2D1RenderTarget& target, Field field, const D2D1_REC
     draw_text(target, field_hint(field), app.fmt_field.Get(), text_box, app.solid.Get());
   } else {
     app.solid->SetColor(rgb(palette(app).text));
-    // Password-bearing strings are shown as typed: this is the operator's own
-    // configuration file, and hiding them would make a typo impossible to spot.
     draw_text(target, wide, app.fmt_field.Get(), text_box, app.solid.Get());
   }
 
@@ -2391,10 +2515,9 @@ void draw_form(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   }
 
   // An empty form explains itself rather than looking broken.
-  if (app.form.certification_connection_string.empty() &&
-      app.form.billing_connection_string.empty()) {
+  if (app.form.certification.server.empty() && app.form.billing.server.empty()) {
     app.solid->SetColor(rgb(palette(app).faint));
-    draw_text(target, L"Fill in both connection strings, then Save.",
+    draw_text(target, L"Fill in both SQL servers, then Save.",
               app.fmt_status.Get(),
               D2D1::RectF(card.left + kPadding, card.bottom - 30.0F, card.right - kPadding,
                           card.bottom - 12.0F),
@@ -3383,9 +3506,16 @@ void delete_forward(App& app) {
 /// Moves focus between fields the way Tab does, wrapping at the ends.
 void move_focus(App& app, bool backwards) {
   int next = app.focused == Field::count ? -1 : static_cast<int>(app.focused);
-  next = backwards ? (next <= 0 ? kFieldCount - 1 : next - 1)
-                   : (next + 1 >= kFieldCount ? 0 : next + 1);
-  focus_field(app, static_cast<Field>(next));
+  // Skip the login-type buttons and any switched-off box; at most one lap, so a
+  // form with nothing focusable cannot spin.
+  for (int step = 0; step < kFieldCount; ++step) {
+    next = backwards ? (next <= 0 ? kFieldCount - 1 : next - 1)
+                     : (next + 1 >= kFieldCount ? 0 : next + 1);
+    if (field_focusable(app, static_cast<Field>(next))) {
+      focus_field(app, static_cast<Field>(next));
+      return;
+    }
+  }
 }
 
 [[nodiscard]] bool field_at(const App& app, D2D1_SIZE_F size, D2D1_POINT_2F cursor,
@@ -3727,7 +3857,31 @@ void handle_press(App& app, HWND window, D2D1_POINT_2F cursor) {
   const D2D1_SIZE_F size = client_size(app);
   if (!chrome_click(app, cursor, size)) {
     Field field = Field::count;
-    if (app.page == Page::configuration && field_at(app, size, cursor, field)) {
+    if (app.page == Page::configuration && field_at(app, size, cursor, field) &&
+        is_auth_field(field)) {
+      // The login-type buttons: pick the mode under the pointer.
+      for (std::size_t row = 0; row < kFormRows.size(); ++row) {
+        if (kFormRows[row].left != field) {
+          continue;
+        }
+        for (int index = 0; index < kAuthChoiceCount; ++index) {
+          if (inside(cursor, auth_choice_rect(row_boxes(app, size, row).left, index))) {
+            const std::string mode = auth_text(static_cast<replace::common::db::SqlAuthMode>(index));
+            if (app.form.text(field) != mode) {
+              app.form.set_text(field, mode);
+              app.error_field = Field::count;
+              if (!field_enabled(app, app.focused)) {
+                app.focused = Field::count;
+              }
+            }
+          }
+        }
+      }
+      app.selecting = false;
+    } else if (app.page == Page::configuration && field_at(app, size, cursor, field) &&
+               !field_enabled(app, field)) {
+      app.focused = Field::count;
+    } else if (app.page == Page::configuration && field_at(app, size, cursor, field)) {
       const bool same_field = app.focused == field;
       if (!same_field) {
         focus_field(app, field);

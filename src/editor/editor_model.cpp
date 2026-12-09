@@ -43,71 +43,130 @@ constexpr std::string_view kConfigRelative = "Config/Certification.json";
 
 }  // namespace
 
+namespace {
+
+using common::db::SqlAuthMode;
+using common::db::SqlConnectionSettings;
+
+ConfigForm::SqlBlock block_from_string(const std::string& connection_string) {
+  const SqlConnectionSettings settings = common::db::parse_sql_connection(connection_string);
+  ConfigForm::SqlBlock block;
+  block.server = settings.server;
+  block.database = settings.database;
+  block.auth = auth_text(settings.mode);
+  block.user = settings.user;
+  block.password = settings.password;
+  block.options = settings.options;
+  return block;
+}
+
+[[nodiscard]] std::string block_to_string(const ConfigForm::SqlBlock& block) {
+  SqlConnectionSettings settings;
+  settings.mode = auth_mode_from_text(block.auth);
+  settings.server = std::string(trim(block.server));
+  settings.database = std::string(trim(block.database));
+  settings.user = std::string(trim(block.user));
+  settings.password = block.password;
+  settings.options = std::string(trim(block.options));
+  return common::db::build_sql_connection(settings);
+}
+
+/// Pointer to the text a field edits. One table keeps `text` and `set_text` in
+/// step, so a new field cannot be readable but not writable.
+[[nodiscard]] std::string* slot(ConfigForm& form, Field field) {
+  switch (field) {
+    case Field::certification_server: return &form.certification.server;
+    case Field::certification_database: return &form.certification.database;
+    case Field::certification_auth: return &form.certification.auth;
+    case Field::certification_user: return &form.certification.user;
+    case Field::certification_password: return &form.certification.password;
+    case Field::certification_options: return &form.certification.options;
+    case Field::odbc_driver: return &form.odbc_driver;
+    case Field::billing_ip: return &form.billing_ip;
+    case Field::billing_port: return &form.billing_port;
+    case Field::billing_server: return &form.billing.server;
+    case Field::billing_database: return &form.billing.database;
+    case Field::billing_auth: return &form.billing.auth;
+    case Field::billing_user: return &form.billing.user;
+    case Field::billing_password: return &form.billing.password;
+    case Field::billing_options: return &form.billing.options;
+    case Field::billing_odbc_driver: return &form.billing_odbc_driver;
+    case Field::whitelist_hosts: return &form.whitelist_hosts;
+    case Field::whitelist_ips: return &form.whitelist_ips;
+    case Field::count: break;
+  }
+  return nullptr;
+}
+
+/// First problem inside one SQL block, or nothing.
+[[nodiscard]] std::optional<FormError> validate_block(const ConfigForm::SqlBlock& block,
+                                                      SqlTarget target, const char* name) {
+  const SqlFields fields = sql_fields(target);
+  if (trim(block.server).empty()) {
+    return FormError{fields.server, std::string(name) + " server is required"};
+  }
+  if (trim(block.database).empty()) {
+    return FormError{fields.database, std::string(name) + " database is required"};
+  }
+  if (auth_mode_from_text(block.auth) != SqlAuthMode::windows_login &&
+      trim(block.user).empty()) {
+    return FormError{fields.user, std::string(name) + " user is required for a SQL login"};
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+std::string auth_text(SqlAuthMode mode) {
+  switch (mode) {
+    case SqlAuthMode::windows_login: return "windows";
+    case SqlAuthMode::remote_sql_login: return "remote";
+    case SqlAuthMode::sql_login: break;
+  }
+  return "sql";
+}
+
+SqlAuthMode auth_mode_from_text(std::string_view text) {
+  if (text == "windows") {
+    return SqlAuthMode::windows_login;
+  }
+  if (text == "remote") {
+    return SqlAuthMode::remote_sql_login;
+  }
+  return SqlAuthMode::sql_login;
+}
+
 ConfigForm ConfigForm::from_config(const CertificationConfig& configuration) {
   ConfigForm form;
-  form.certification_connection_string = configuration.certification_connection_string;
+  form.certification = block_from_string(configuration.certification_connection_string);
   form.odbc_driver = configuration.odbc_driver.value_or(std::string{});
   form.billing_ip = configuration.billing.ip;
   form.billing_port = std::to_string(configuration.billing.port);
-  form.billing_connection_string = configuration.billing.connection_string;
+  form.billing = block_from_string(configuration.billing.connection_string);
   form.billing_odbc_driver = configuration.billing.odbc_driver.value_or(std::string{});
   form.whitelist_hosts = join_list(configuration.billing.whitelist_hosts);
   form.whitelist_ips = join_list(configuration.billing.whitelist_ips);
   return form;
 }
 
+std::string ConfigForm::connection_string(SqlTarget target) const {
+  return block_to_string(target == SqlTarget::certification ? certification : billing);
+}
+
+SqlAuthMode ConfigForm::auth_mode(SqlTarget target) const {
+  return auth_mode_from_text(target == SqlTarget::certification ? certification.auth
+                                                               : billing.auth);
+}
+
 const std::string& ConfigForm::text(Field field) const {
-  switch (field) {
-    case Field::certification_connection_string:
-      return certification_connection_string;
-    case Field::odbc_driver:
-      return odbc_driver;
-    case Field::billing_ip:
-      return billing_ip;
-    case Field::billing_port:
-      return billing_port;
-    case Field::billing_connection_string:
-      return billing_connection_string;
-    case Field::billing_odbc_driver:
-      return billing_odbc_driver;
-    case Field::whitelist_hosts:
-      return whitelist_hosts;
-    case Field::whitelist_ips:
-      return whitelist_ips;
-    case Field::count:
-      break;
-  }
-  return certification_connection_string;
+  // `slot` is non-const because `set_text` shares it; reading never modifies.
+  const std::string* value = slot(const_cast<ConfigForm&>(*this), field);
+  return value != nullptr ? *value : certification.server;
 }
 
 void ConfigForm::set_text(Field field, std::string_view value) {
-  switch (field) {
-    case Field::certification_connection_string:
-      certification_connection_string.assign(value);
-      return;
-    case Field::odbc_driver:
-      odbc_driver.assign(value);
-      return;
-    case Field::billing_ip:
-      billing_ip.assign(value);
-      return;
-    case Field::billing_port:
-      billing_port.assign(value);
-      return;
-    case Field::billing_connection_string:
-      billing_connection_string.assign(value);
-      return;
-    case Field::billing_odbc_driver:
-      billing_odbc_driver.assign(value);
-      return;
-    case Field::whitelist_hosts:
-      whitelist_hosts.assign(value);
-      return;
-    case Field::whitelist_ips:
-      whitelist_ips.assign(value);
-      return;
-    case Field::count:
-      return;
+  if (std::string* target = slot(*this, field); target != nullptr) {
+    target->assign(value);
   }
 }
 
@@ -124,9 +183,8 @@ bool ConfigForm::same_as(const ConfigForm& other) const {
 std::optional<FormError> ConfigForm::validate() const {
   // Same requirements as `parse_config`, checked in the form's own draw order so
   // the first marked row is the one nearest the top of the card.
-  if (trim(certification_connection_string).empty()) {
-    return FormError{Field::certification_connection_string,
-                     "CertificationConnectionString is required"};
+  if (auto problem = validate_block(certification, SqlTarget::certification, "Certification")) {
+    return problem;
   }
   if (trim(billing_ip).empty()) {
     return FormError{Field::billing_ip, "Billing/IP is required"};
@@ -134,11 +192,7 @@ std::optional<FormError> ConfigForm::validate() const {
   if (parse_port(billing_port) == std::nullopt) {
     return FormError{Field::billing_port, "Billing/Port must be 1-65535"};
   }
-  if (trim(billing_connection_string).empty()) {
-    return FormError{Field::billing_connection_string,
-                     "Billing/ConnectionString is required"};
-  }
-  return std::nullopt;
+  return validate_block(billing, SqlTarget::billing, "Billing");
 }
 
 CertificationConfig ConfigForm::to_config() const {
@@ -148,8 +202,7 @@ CertificationConfig ConfigForm::to_config() const {
   }
 
   CertificationConfig configuration;
-  configuration.certification_connection_string =
-      std::string(trim(certification_connection_string));
+  configuration.certification_connection_string = connection_string(SqlTarget::certification);
   if (!trim(odbc_driver).empty()) {
     configuration.odbc_driver = std::string(trim(odbc_driver));
   }
@@ -157,7 +210,7 @@ CertificationConfig ConfigForm::to_config() const {
   // `validate` already rejected anything `parse_port` cannot read, so the
   // dereference is safe and stays here instead of a second format check.
   configuration.billing.port = *parse_port(billing_port);
-  configuration.billing.connection_string = std::string(trim(billing_connection_string));
+  configuration.billing.connection_string = connection_string(SqlTarget::billing);
   if (!trim(billing_odbc_driver).empty()) {
     configuration.billing.odbc_driver = std::string(trim(billing_odbc_driver));
   }

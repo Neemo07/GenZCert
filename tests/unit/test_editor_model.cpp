@@ -82,10 +82,10 @@ TEST_CASE("Editor form treats an empty driver as absent") {
 TEST_CASE("Editor form reports the first invalid field in draw order") {
   ConfigForm form = ConfigForm::from_config(sample_config());
 
-  form.set_text(Field::certification_connection_string, "");
+  form.set_text(Field::certification_server, "");
   const std::optional<FormError> missing_string = form.validate();
   CHECK(missing_string.has_value());
-  CHECK_EQ(missing_string->field, Field::certification_connection_string);
+  CHECK_EQ(missing_string->field, Field::certification_server);
 
   form = ConfigForm::from_config(sample_config());
   form.set_text(Field::billing_port, "0");
@@ -105,7 +105,7 @@ TEST_CASE("Editor form reports the first invalid field in draw order") {
 
 TEST_CASE("Editor form refuses to build a configuration that would not validate") {
   ConfigForm form = ConfigForm::from_config(sample_config());
-  form.set_text(Field::billing_connection_string, "");
+  form.set_text(Field::billing_database, "");
   CHECK_THROWS_AS(form.to_config(), ConfigError);
 }
 
@@ -190,4 +190,50 @@ TEST_CASE("Editor names the nine certification tables") {
   CHECK_EQ(tables.size(), std::size_t{9});
   CHECK_EQ(tables.front(), std::string("Module"));
   CHECK_EQ(tables.back(), std::string("ServerCord"));
+}
+
+TEST_CASE("Editor form splits a connection string into the login-type fields") {
+  CertificationConfig configuration = sample_config();
+  configuration.certification_connection_string =
+      "Data Source=.\\SQLEXPRESS;Initial Catalog=SRO_CERTIFICATION;Integrated Security=True";
+  configuration.billing.connection_string =
+      "Data Source=1.2.3.4,1433;Initial Catalog=SRO_VT_ACCOUNT;User ID=sa;Password=p;"
+      "Encrypt=True;TrustServerCertificate=True;Application Name=GenZCert";
+  const ConfigForm form = ConfigForm::from_config(configuration);
+
+  CHECK_EQ(form.text(Field::certification_auth), std::string("windows"));
+  CHECK_EQ(form.text(Field::certification_server), std::string(".\\SQLEXPRESS"));
+  CHECK(form.text(Field::certification_user).empty());
+
+  CHECK_EQ(form.text(Field::billing_auth), std::string("remote"));
+  CHECK_EQ(form.text(Field::billing_server), std::string("1.2.3.4,1433"));
+  CHECK_EQ(form.text(Field::billing_user), std::string("sa"));
+  CHECK_EQ(form.text(Field::billing_options), std::string("Application Name=GenZCert"));
+
+  // Rebuilding keeps the mode, the credentials and the unrelated option.
+  const CertificationConfig rebuilt = form.to_config();
+  CHECK_EQ(rebuilt.certification_connection_string,
+           configuration.certification_connection_string);
+  CHECK_EQ(rebuilt.billing.connection_string, configuration.billing.connection_string);
+}
+
+TEST_CASE("Editor form switching the login type changes the connection string") {
+  ConfigForm form = ConfigForm::from_config(sample_config());
+  CHECK_EQ(form.text(Field::certification_auth), std::string("sql"));
+
+  form.set_text(Field::certification_auth, "windows");
+  const std::string windows = form.to_config().certification_connection_string;
+  CHECK(windows.find("Integrated Security=True") != std::string::npos);
+  CHECK(windows.find("Password") == std::string::npos);
+  // A Windows login needs no user, so validation must not ask for one.
+  form.set_text(Field::certification_user, "");
+  CHECK_EQ(form.validate().has_value(), false);
+
+  form.set_text(Field::certification_auth, "remote");
+  CHECK(form.validate().has_value());
+  CHECK_EQ(form.validate()->field, Field::certification_user);
+  form.set_text(Field::certification_user, "sa");
+  const std::string remote = form.to_config().certification_connection_string;
+  CHECK(remote.find("Encrypt=True") != std::string::npos);
+  CHECK(remote.find("TrustServerCertificate=True") != std::string::npos);
 }
