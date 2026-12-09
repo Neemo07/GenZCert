@@ -163,3 +163,52 @@ TEST_CASE("Redacted connection string hides only password values") {
 }
 
 }  // namespace
+
+TEST_CASE("SQL connection settings parse the three login types") {
+  using replace::common::db::SqlAuthMode;
+  using replace::common::db::parse_sql_connection;
+
+  const auto windows =
+      parse_sql_connection("Data Source=.;Initial Catalog=D;Integrated Security=SSPI");
+  CHECK(windows.mode == SqlAuthMode::windows_login);
+  CHECK(windows.user.empty());
+
+  const auto sql = parse_sql_connection("Server=h;Database=D;User Id=u;Password=p");
+  CHECK(sql.mode == SqlAuthMode::sql_login);
+  CHECK_EQ(sql.user, std::string("u"));
+
+  const auto remote =
+      parse_sql_connection("Data Source=1.2.3.4,1433;Initial Catalog=D;User ID=u;Password=p;"
+                           "Encrypt=Yes;TrustServerCertificate=Yes");
+  CHECK(remote.mode == SqlAuthMode::remote_sql_login);
+  CHECK(remote.options.empty());
+}
+
+TEST_CASE("SQL connection settings round-trip values that need quoting") {
+  using replace::common::db::SqlAuthMode;
+  using replace::common::db::SqlConnectionSettings;
+  using replace::common::db::build_sql_connection;
+  using replace::common::db::parse_sql_connection;
+
+  SqlConnectionSettings settings;
+  settings.mode = SqlAuthMode::sql_login;
+  settings.server = "host,1433";
+  settings.database = "SRO_VT_ACCOUNT";
+  settings.user = "sa";
+  settings.password = "a;b=c\"d'e";
+  const SqlConnectionSettings back = parse_sql_connection(build_sql_connection(settings));
+  CHECK_EQ(back.password, settings.password);
+  CHECK_EQ(back.server, settings.server);
+  CHECK(back.mode == SqlAuthMode::sql_login);
+
+  // The mapped ODBC string carries the same credentials.
+  const auto mapping = replace::common::db::map_connection_string(build_sql_connection(settings));
+  bool found = false;
+  for (const auto& entry : mapping.entries) {
+    if (entry.key == "PWD") {
+      found = true;
+      CHECK_EQ(entry.value, settings.password);
+    }
+  }
+  CHECK(found);
+}

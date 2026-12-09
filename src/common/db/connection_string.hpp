@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,6 +47,41 @@ struct ConnectionStringMapping {
 /// to try the fallback list.
 [[nodiscard]] std::string to_odbc_string(const std::vector<ConnectionStringEntry>& entries,
                                          std::string_view driver);
+
+/// How the server is reached. This is what an operator thinks in, so the editor
+/// offers it instead of a raw connection string.
+enum class SqlAuthMode : std::uint8_t {
+  /// Windows account of the process (`Integrated Security=True`). Same machine or
+  /// the same domain only; it cannot cross the internet.
+  windows_login = 0,
+  /// SQL Server login with a user and password, plain connection.
+  sql_login = 1,
+  /// SQL login to a remote server: `host,port`, encrypted, certificate trusted.
+  remote_sql_login = 2,
+};
+
+/// The four things an operator fills in plus whatever else the string carried.
+struct SqlConnectionSettings final {
+  SqlAuthMode mode = SqlAuthMode::sql_login;
+  std::string server;    ///< `Data Source`: `.\SQLEXPRESS`, `127.0.0.1`, `1.2.3.4,1433`
+  std::string database;  ///< `Initial Catalog`
+  std::string user;      ///< unused for `windows_login`
+  std::string password;  ///< unused for `windows_login`
+  /// Other `Key=Value` pairs, kept verbatim so editing the four fields never
+  /// drops `Application Name` or a custom `Driver`.
+  std::string options;
+};
+
+/// Splits a .NET connection string into the settings above. `Integrated
+/// Security` selects `windows_login`; otherwise `Encrypt` true selects
+/// `remote_sql_login`; otherwise `sql_login`. `Encrypt` and
+/// `TrustServerCertificate` are only consumed in the remote mode, elsewhere they
+/// stay in `options` so nothing the file said is lost.
+[[nodiscard]] SqlConnectionSettings parse_sql_connection(std::string_view net_connection_string);
+
+/// Renders settings as a .NET connection string that `map_connection_string`
+/// reads back to the same settings. Values that need it are quoted.
+[[nodiscard]] std::string build_sql_connection(const SqlConnectionSettings& settings);
 
 /// Replaces every password value with `***`, keeping the rest of the text
 /// byte-for-byte so a redacted string is still recognisable. Used for

@@ -1,4 +1,4 @@
-﻿#define WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "gui/dashboard.hpp"
 
@@ -23,6 +23,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <cwctype>
 #include <deque>
 #include <filesystem>
@@ -174,6 +175,8 @@ constexpr std::size_t kMaxSamples = 240;
 constexpr std::size_t kMaxLogEntries = 200;
 
 struct LogEntry final {
+  /// Monotonic id, so a selection survives new lines arriving and old ones being trimmed.
+  std::uint64_t id = 0;
   bool warning = false;
   std::wstring text;
   SYSTEMTIME at{};
@@ -290,6 +293,13 @@ struct App final {
   /// is the state the panel opens in; a larger value reveals older lines above.
   float log_scroll = 0.0F;
   bool log_drag = false;
+  /// Row selection: the ids of the first and last selected line (0 = none). Every
+  /// visible line between them, inclusive, is selected. Dragging over rows, shift
+  /// click, Ctrl+A and the context menu all work on this range.
+  std::uint64_t next_log_id = 1;
+  std::uint64_t log_sel_anchor = 0;
+  std::uint64_t log_sel_end = 0;
+  bool log_select_drag = false;
   /// Height of the log panel. The grip on its top edge drags it, and a double
   /// click there toggles between collapsed and expanded. `log_height` is clamped
   /// against the client area whenever it is read, so the panel can never take the
@@ -671,6 +681,7 @@ void fit_view(App& app) {
 /// trimming the oldest entries is still a single `resize` at the back.
 void push_log(App& app, bool warning, std::wstring text) {
   LogEntry entry;
+  entry.id = app.next_log_id++;
   entry.warning = warning;
   entry.text = std::move(text);
   GetLocalTime(&entry.at);
@@ -1030,12 +1041,57 @@ void browse_module(App& app, int body_id) {
   push_log(app, false, L"Browse " + label + L": " + chosen);
 }
 
+[[nodiscard]] bool same_text(std::wstring_view left, std::wstring_view right);
+[[nodiscard]] bool is_certification_module(std::string_view module) noexcept;
+
+/// Looks for `<module>.exe` under `root`, `max_depth` folders deep, ignoring case.
+/// Unreadable folders are skipped and the walk stops after a fixed number of
+/// entries, so a root that is a whole drive cannot freeze the window.
+[[nodiscard]] std::wstring find_file_below(const std::filesystem::path& root,
+                                           const std::wstring& wanted, int max_depth) {
+  namespace fs = std::filesystem;
+  std::error_code code;
+  fs::recursive_directory_iterator walk(root, fs::directory_options::skip_permission_denied,
+                                        code);
+  std::size_t visited = 0;
+  for (; !code && walk != fs::recursive_directory_iterator(); walk.increment(code)) {
+    if (++visited > 20000) {
+      break;
+    }
+    if (walk.depth() >= max_depth) {
+      walk.disable_recursion_pending();
+    }
+    std::error_code type_code;
+    if (!walk->is_regular_file(type_code)) {
+      continue;
+    }
+    if (same_text(walk->path().filename().wstring(), wanted)) {
+      return walk->path().wstring();
+    }
+  }
+  return {};
+}
+
+/// Finds a module's executable without asking: first in this binary's folder and
+/// below it, then in the parent folder and below it, which is where a server
+/// tree with one folder per module keeps the siblings.
+[[nodiscard]] std::wstring find_module_executable(const std::wstring& directory,
+                                                  const std::string& module) {
+  const std::wstring wanted = widen(module) + L".exe";
+  const std::filesystem::path here(directory);
+  std::wstring found = find_file_below(here, wanted, 4);
+  if (found.empty() && here.has_parent_path() && here.parent_path() != here) {
+    found = find_file_below(here.parent_path(), wanted, 4);
+  }
+  return found;
+}
+
 /// Starts the module's own executable from this binary's folder, the way the
 /// reference window starts a sibling module. No configuration is invented: when
 /// the file is absent the operator gets a logged warning instead of a fake start.
 /// Launches the module's executable. Returns false when nothing was started, so
 /// `Start all` can report how many nodes it really launched.
-[[nodiscard]] bool start_module(App& app, int body_id) {
+[[nodiscard]] bool start_module(App& app, int body_id, bool prompt_browse = true) {
   const replace::gui::ClusterNode* node = snapshot_node(app, body_id);
   const bool smc = body_id == kSmcBodyId;
   if (!smc && node == nullptr) {
@@ -1044,6 +1100,11 @@ void browse_module(App& app, int body_id) {
   const std::string module = smc ? "SMC" : node->module;
   ModuleState& state = app.modules[body_id];
   const std::wstring label = node_label(app, body_id);
+  if (!smc && is_certification_module(module)) {
+    // This body is the running server itself, so there is no executable to find.
+    push_log(app, false, L"Start " + label + L": this is the running server, nothing to start.");
+    return false;
+  }
   if (state.running) {
     push_log(app, false, L"Start " + label + L": already running (pid " +
                              std::to_wstring(state.pid) + L").");
@@ -1062,9 +1123,26 @@ void browse_module(App& app, int body_id) {
     executable = override->second;
   }
   if (GetFileAttributesW(executable.c_str()) == INVALID_FILE_ATTRIBUTES) {
-    push_log(app, true, L"Start " + label + L": " + executable +
-                             L" does not exist, nothing to launch.");
-    return false;
+    // Not where it was expected (or chosen): look for it by name, and remember
+    // what was found so the next Start needs no search.
+    const std::wstring found = find_module_executable(directory, module);
+    if (found.empty()) {
+      push_log(app, true, L"Start " + label + L": " + widen(module) +
+                               L".exe was not found next to this program or in the folder "
+                               L"above it.");
+      if (prompt_browse) {
+        push_log(app, false, L"Start " + label + L": choose the file, then press Start again.");
+        PostMessageW(app.window, kBrowseRequest,
+                     static_cast<WPARAM>(static_cast<std::uint32_t>(body_id)), 0);
+      } else {
+        push_log(app, true, L"Start " + label + L": press Browse on its card to choose it.");
+      }
+      return false;
+    }
+    executable = found;
+    app.module_paths[module] = found;
+    save_module_overrides(app);
+    push_log(app, false, L"Start " + label + L": found " + found);
   }
 
   // The child runs in the chosen executable's folder, so its own relative files
@@ -1335,7 +1413,7 @@ void start_next_queued_module(App& app) {
   }
   const int body_id = app.start_all_queue.front();
   app.start_all_queue.erase(app.start_all_queue.begin());
-  if (start_module(app, body_id)) {
+  if (start_module(app, body_id, false)) {
     ++app.start_all_started;
   } else {
     ++app.start_all_skipped;
@@ -2479,6 +2557,106 @@ void draw_notice(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
   return shown;
 }
 
+/// Visible entries, oldest first, which is the order the rows are drawn in.
+[[nodiscard]] std::vector<const LogEntry*> log_visible_entries(const App& app) {
+  std::vector<const LogEntry*> rows;
+  for (auto entry = app.log.rbegin(); entry != app.log.rend(); ++entry) {
+    if (log_visible(app, *entry)) {
+      rows.push_back(&*entry);
+    }
+  }
+  return rows;
+}
+
+[[nodiscard]] bool log_has_selection(const App& app) {
+  return app.log_sel_anchor != 0 && app.log_sel_end != 0;
+}
+
+[[nodiscard]] bool log_selected(const App& app, const LogEntry& entry) {
+  if (!log_has_selection(app)) {
+    return false;
+  }
+  const std::uint64_t low = std::min(app.log_sel_anchor, app.log_sel_end);
+  const std::uint64_t high = std::max(app.log_sel_anchor, app.log_sel_end);
+  return entry.id >= low && entry.id <= high;
+}
+
+/// Id of the visible entry under `y`, clamped to the first/last row when the
+/// pointer is above or below the list (so a drag past the edge still extends).
+/// Zero when nothing is visible.
+[[nodiscard]] std::uint64_t log_id_at(const App& app, D2D1_SIZE_F size, float y) {
+  const std::vector<const LogEntry*> rows = log_visible_entries(app);
+  if (rows.empty()) {
+    return 0;
+  }
+  const D2D1_RECT_F area = log_rows_rect(size, log_panel_height(app, size));
+  const float total = static_cast<float>(rows.size()) * kLogRowHeight;
+  const float first = area.bottom - total + app.log_scroll;
+  const float index = std::floor((y - first) / kLogRowHeight);
+  const auto clamped = static_cast<std::size_t>(
+      std::clamp(index, 0.0F, static_cast<float>(rows.size() - 1)));
+  return rows[clamped]->id;
+}
+
+/// Text of the selected lines, or of every visible line when nothing is selected,
+/// one per line as `[time] type: text`. The full text is copied, not what fits
+/// on screen, so a long error can be pasted whole.
+[[nodiscard]] std::wstring log_copy_text(const App& app) {
+  const bool selection = log_has_selection(app);
+  std::wstring out;
+  for (const LogEntry* entry : log_visible_entries(app)) {
+    if (selection && !log_selected(app, *entry)) {
+      continue;
+    }
+    out += L"[" + stamp_text(entry->at) + L"] " + (entry->warning ? L"warn" : L"notify") +
+           L": " + entry->text + L"\r\n";
+  }
+  return out;
+}
+
+/// Puts the log text on the clipboard. Returns the number of lines copied.
+std::size_t copy_log_to_clipboard(App& app) {
+  const std::wstring text = log_copy_text(app);
+  if (text.empty()) {
+    return 0;
+  }
+  if (OpenClipboard(app.window) == FALSE) {
+    push_log(app, true, L"Copy: the clipboard is busy, try again.");
+    return 0;
+  }
+  EmptyClipboard();
+  const std::size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+  HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+  if (memory != nullptr) {
+    void* locked = GlobalLock(memory);
+    if (locked != nullptr) {
+      std::memcpy(locked, text.c_str(), bytes);
+      GlobalUnlock(memory);
+      if (SetClipboardData(CF_UNICODETEXT, memory) == nullptr) {
+        GlobalFree(memory);
+      }
+    } else {
+      GlobalFree(memory);
+    }
+  }
+  CloseClipboard();
+  return static_cast<std::size_t>(std::count(text.begin(), text.end(), L'\n'));
+}
+
+void select_all_log(App& app) {
+  const std::vector<const LogEntry*> rows = log_visible_entries(app);
+  if (rows.empty()) {
+    return;
+  }
+  app.log_sel_anchor = rows.front()->id;
+  app.log_sel_end = rows.back()->id;
+}
+
+[[nodiscard]] D2D1_RECT_F log_copy_rect(D2D1_SIZE_F size, float log_height) {
+  const float top = size.height - log_height + kLogHandleHeight;
+  return D2D1::RectF(size.width - 206.0F, top + 5.0F, size.width - 128.0F, top + 24.0F);
+}
+
 /// Scroll distance available beyond the first screenful of rows. Zero when every
 /// visible entry already fits, which is what hides the bar.
 [[nodiscard]] float log_scroll_limit(const App& app, D2D1_SIZE_F size) {
@@ -2571,8 +2749,18 @@ void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
                                        std::to_wstring(app.log.size()) + L" entries";
   app.solid->SetColor(rgb(palette(app).faint));
   draw_text(target, count, app.fmt_log_text.Get(),
-            D2D1::RectF(size.width - 240.0F, filter_top, size.width - 130.0F,
+            D2D1::RectF(size.width - 420.0F, filter_top, size.width - 214.0F,
                         filter_top + 18.0F),
+            app.solid.Get());
+  const D2D1_RECT_F copy = log_copy_rect(size, log_height);
+  app.solid->SetColor(rgb(palette(app).chip_fill));
+  target.FillRoundedRectangle(D2D1::RoundedRect(copy, 3.0F, 3.0F), app.solid.Get());
+  app.solid->SetColor(rgb(palette(app).border_strong));
+  target.DrawRoundedRectangle(D2D1::RoundedRect(copy, 3.0F, 3.0F), app.solid.Get(), 1.0F);
+  app.solid->SetColor(rgb(palette(app).muted));
+  draw_text(target, log_has_selection(app) ? L"Copy selected" : L"Copy all",
+            app.fmt_button.Get(),
+            D2D1::RectF(copy.left + 4.0F, copy.top, copy.right - 4.0F, copy.bottom),
             app.solid.Get());
   const D2D1_RECT_F filter = log_filter_rect(size, log_height);
   app.solid->SetColor(rgb(palette(app).chip_fill));
@@ -2620,6 +2808,11 @@ void draw_log_panel(App& app, ID2D1RenderTarget& target, D2D1_SIZE_F size) {
     }
     if (y > rows_area.bottom) {
       break;
+    }
+    if (log_selected(app, *entry)) {
+      app.solid->SetColor(rgb(palette(app).accent, 0.22F));
+      target.FillRectangle(D2D1::RectF(rows_area.left, y, rows_area.right, y + kLogRowHeight),
+                           app.solid.Get());
     }
     app.solid->SetColor(entry->warning ? rgb(palette(app).warning) : rgb(palette(app).accent));
     target.FillEllipse(D2D1::Ellipse(D2D1::Point2F(20.0F, y + 9.0F), 3.0F, 3.0F),
@@ -3120,7 +3313,66 @@ void toggle_theme(App& app) {
     InvalidateRect(app.window, nullptr, FALSE);
     return true;
   }
+  if (inside(cursor, log_copy_rect(size, log_height))) {
+    const bool selected = log_has_selection(app);
+    const std::size_t lines = copy_log_to_clipboard(app);
+    if (lines != 0) {
+      show_notice(app, L"Copied " + std::to_wstring(lines) +
+                           (selected ? L" selected log line(s)" : L" log line(s)"), 2000);
+    }
+    return true;
+  }
+  // A press on the rows selects: a plain press starts a new selection (and a drag
+  // extends it), shift extends the existing one.
+  if (inside(cursor, log_rows_rect(size, log_height))) {
+    const std::uint64_t id = log_id_at(app, size, cursor.y);
+    if (id != 0) {
+      const bool extend = (GetKeyState(VK_SHIFT) & 0x8000) != 0 && log_has_selection(app);
+      if (!extend) {
+        app.log_sel_anchor = id;
+      }
+      app.log_sel_end = id;
+      app.log_select_drag = true;
+      app.log_search_focused = false;
+      SetCapture(app.window);
+      SetFocus(app.window);
+      InvalidateRect(app.window, nullptr, FALSE);
+    }
+    return true;
+  }
   return false;
+}
+
+/// Right-click menu over the log rows: copy and selection commands.
+void log_context_menu(App& app, POINT screen) {
+  enum : UINT { kCopy = 1, kCopyAll = 2, kSelectAll = 3, kClear = 4 };
+  HMENU menu = CreatePopupMenu();
+  if (menu == nullptr) {
+    return;
+  }
+  const UINT has_selection = log_has_selection(app) ? MF_ENABLED : MF_GRAYED;
+  AppendMenuW(menu, MF_STRING | has_selection, kCopy, L"Copy selected\tCtrl+C");
+  AppendMenuW(menu, MF_STRING, kCopyAll, L"Copy all visible lines");
+  AppendMenuW(menu, MF_STRING, kSelectAll, L"Select all\tCtrl+A");
+  AppendMenuW(menu, MF_STRING | has_selection, kClear, L"Clear selection");
+  const UINT chosen = static_cast<UINT>(TrackPopupMenu(
+      menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen.x, screen.y, 0, app.window, nullptr));
+  DestroyMenu(menu);
+  if (chosen == kCopy) {
+    copy_log_to_clipboard(app);
+  } else if (chosen == kCopyAll) {
+    const std::uint64_t keep_a = app.log_sel_anchor;
+    const std::uint64_t keep_b = app.log_sel_end;
+    app.log_sel_anchor = app.log_sel_end = 0;
+    copy_log_to_clipboard(app);
+    app.log_sel_anchor = keep_a;
+    app.log_sel_end = keep_b;
+  } else if (chosen == kSelectAll) {
+    select_all_log(app);
+  } else if (chosen == kClear) {
+    app.log_sel_anchor = app.log_sel_end = 0;
+  }
+  InvalidateRect(app.window, nullptr, FALSE);
 }
 
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -3365,6 +3617,24 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         InvalidateRect(window, nullptr, FALSE);
         return 0;
       }
+      if (app->log_select_drag) {
+        const D2D1_SIZE_F size = client_size(*app);
+        const D2D1_RECT_F rows = log_rows_rect(size, log_panel_height(*app, size));
+        const float y = mouse_point(*app, lparam).y;
+        // Dragging past the top or bottom edge scrolls, so a long span can be selected.
+        const float limit = log_scroll_limit(*app, size);
+        if (y < rows.top) {
+          app->log_scroll = std::clamp(app->log_scroll + 6.0F, 0.0F, limit);
+        } else if (y > rows.bottom) {
+          app->log_scroll = std::clamp(app->log_scroll - 6.0F, 0.0F, limit);
+        }
+        const std::uint64_t id = log_id_at(*app, size, y);
+        if (id != 0) {
+          app->log_sel_end = id;
+        }
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+      }
       if (app->log_drag) {
         const D2D1_SIZE_F size = client_size(*app);
         app->log_scroll = log_scroll_for_pointer(
@@ -3498,6 +3768,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           app->log_drag = false;
           InvalidateRect(window, nullptr, FALSE);
         }
+        if (app->log_select_drag) {
+          app->log_select_drag = false;
+          InvalidateRect(window, nullptr, FALSE);
+        }
         if (app->log_height_drag) {
           app->log_height_drag = false;
           // The fit is computed against the map, so a resize of the log must refit
@@ -3521,6 +3795,25 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         if (typed >= L' ' && typed != 0x7F && app->log_search.size() < 60) {
           app->log_search.push_back(typed);
           InvalidateRect(window, nullptr, FALSE);
+          return 0;
+        }
+      }
+      break;
+    case WM_RBUTTONUP:
+      if (app != nullptr) {
+        const D2D1_SIZE_F size = client_size(*app);
+        const D2D1_POINT_2F cursor = mouse_point(*app, lparam);
+        if (cursor.y >= size.height - log_panel_height(*app, size) + kLogHandleHeight) {
+          // Right-clicking a row outside the selection moves the selection to it.
+          if (inside(cursor, log_rows_rect(size, log_panel_height(*app, size)))) {
+            const std::uint64_t id = log_id_at(*app, size, cursor.y);
+            if (id != 0 && !log_has_selection(*app)) {
+              app->log_sel_anchor = app->log_sel_end = id;
+            }
+          }
+          POINT screen{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+          ClientToScreen(window, &screen);
+          log_context_menu(*app, screen);
           return 0;
         }
       }
@@ -3603,6 +3896,24 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       break;
     case WM_KEYDOWN:
       if (app != nullptr) {
+        const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (control && wparam == 'C' && (log_has_selection(*app) || !app->log_search_focused)) {
+          const std::size_t lines = copy_log_to_clipboard(*app);
+          if (lines != 0) {
+            show_notice(*app, L"Copied " + std::to_wstring(lines) + L" log line(s)", 2000);
+          }
+          return 0;
+        }
+        if (control && wparam == 'A' && !app->log_search_focused) {
+          select_all_log(*app);
+          InvalidateRect(window, nullptr, FALSE);
+          return 0;
+        }
+        if (wparam == VK_ESCAPE && log_has_selection(*app)) {
+          app->log_sel_anchor = app->log_sel_end = 0;
+          InvalidateRect(window, nullptr, FALSE);
+          return 0;
+        }
         if (app->log_search_focused) {
           if (wparam == VK_BACK) {
             if (!app->log_search.empty()) {

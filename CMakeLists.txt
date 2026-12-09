@@ -133,17 +133,6 @@ if(WIN32)
     )
     target_compile_definitions(GenZCert PRIVATE UNICODE _UNICODE)
 
-    # The server reads Config/Certification.json from its working directory, so a
-    # fresh build tree gets a usable sample without a manual copy step. An
-    # edited copy in the output tree is never overwritten.
-    add_custom_command(TARGET GenZCert POST_BUILD
-      COMMAND ${CMAKE_COMMAND}
-        -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/config/Certification.json
-        -DDESTINATION=$<TARGET_FILE_DIR:GenZCert>/Config/Certification.json
-        -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_default_config.cmake
-      COMMENT "Ensuring Config/Certification.json next to GenZCert"
-      VERBATIM)
-
     # A windowed companion for editing Config/Certification.json and browsing the
     # certification database. It shares the portable model and the ODBC layer, so
     # what it writes is exactly what the server reads (PRD D-19), and its

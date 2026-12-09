@@ -293,6 +293,123 @@ std::string to_odbc_string(const std::vector<ConnectionStringEntry>& entries,
   return result;
 }
 
+namespace {
+
+[[nodiscard]] bool is_true(std::string_view value) {
+  return normalize_boolean(value) == "Yes";
+}
+
+/// Quotes a value only when a bare one would be misread by `split_pairs`.
+[[nodiscard]] std::string quote_value(std::string_view value) {
+  const bool plain =
+      value.find_first_of(";=\"'{}") == std::string_view::npos &&
+      (value.empty() || (value.front() != ' ' && value.back() != ' '));
+  if (plain) {
+    return std::string(value);
+  }
+  if (value.find('"') == std::string_view::npos) {
+    return "\"" + std::string(value) + "\"";
+  }
+  if (value.find('\'') == std::string_view::npos) {
+    return "'" + std::string(value) + "'";
+  }
+  std::string escaped = "{";
+  for (const char character : value) {
+    escaped.push_back(character);
+    if (character == '}') {
+      escaped.push_back('}');
+    }
+  }
+  escaped.push_back('}');
+  return escaped;
+}
+
+void append_pair(std::string& out, std::string_view key, std::string_view value) {
+  if (!out.empty()) {
+    out.push_back(';');
+  }
+  out.append(key);
+  out.push_back('=');
+  out.append(quote_value(value));
+}
+
+}  // namespace
+
+SqlConnectionSettings parse_sql_connection(std::string_view net_connection_string) {
+  const auto pairs = split_pairs(net_connection_string);
+
+  bool integrated = false;
+  bool encrypt = false;
+  for (const auto& [key, value] : pairs) {
+    const KeyKind kind = classify(normalize_key(key));
+    if (kind == KeyKind::integrated_security) {
+      integrated = is_true(value);
+    } else if (kind == KeyKind::encrypt) {
+      encrypt = is_true(value);
+    }
+  }
+
+  SqlConnectionSettings settings;
+  settings.mode = integrated ? SqlAuthMode::windows_login
+                             : (encrypt ? SqlAuthMode::remote_sql_login : SqlAuthMode::sql_login);
+  const bool remote = settings.mode == SqlAuthMode::remote_sql_login;
+
+  for (const auto& [key, value] : pairs) {
+    switch (classify(normalize_key(key))) {
+      case KeyKind::server:
+        settings.server = value;
+        continue;
+      case KeyKind::database:
+        settings.database = value;
+        continue;
+      case KeyKind::user:
+        settings.user = value;
+        continue;
+      case KeyKind::password:
+        settings.password = value;
+        continue;
+      case KeyKind::integrated_security:
+        continue;
+      case KeyKind::encrypt:
+      case KeyKind::trust_server_certificate:
+        if (remote) {
+          continue;
+        }
+        break;
+      default:
+        break;
+    }
+    append_pair(settings.options, key, value);
+  }
+  if (settings.mode == SqlAuthMode::windows_login) {
+    settings.user.clear();
+    settings.password.clear();
+  }
+  return settings;
+}
+
+std::string build_sql_connection(const SqlConnectionSettings& settings) {
+  std::string out;
+  append_pair(out, "Data Source", settings.server);
+  append_pair(out, "Initial Catalog", settings.database);
+  if (settings.mode == SqlAuthMode::windows_login) {
+    append_pair(out, "Integrated Security", "True");
+  } else {
+    append_pair(out, "User ID", settings.user);
+    append_pair(out, "Password", settings.password);
+  }
+  if (settings.mode == SqlAuthMode::remote_sql_login) {
+    append_pair(out, "Encrypt", "True");
+    append_pair(out, "TrustServerCertificate", "True");
+  }
+  if (!settings.options.empty()) {
+    out.push_back(';');
+    out.append(settings.options);
+  }
+  return out;
+}
+
+
 std::string redact_connection_string(std::string_view connection_string) {
   // Rebuild from the parsed pairs rather than pattern-matching the text, so a
   // password containing `;` or `Password=` cannot survive the redaction.
