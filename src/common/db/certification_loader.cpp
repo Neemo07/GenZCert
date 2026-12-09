@@ -42,27 +42,25 @@ Logger& loader_logger() { return Logger::get("CertificationManager"); }
 }
 
 /// The nine statements, in the original order and with the original column lists,
-/// except for the column names: the deployed `SRO_CERTIFICATION` schema spells
-/// them `nID`, `szName`, `nFarmID` and so on (PRD D-25). The order and meaning of
-/// every field are unchanged, so the readers below keep their column indexes.
-constexpr std::string_view kModuleSql = "SELECT nID, szName FROM Module";
-constexpr std::string_view kContentSql = "SELECT nID, szName FROM Content";
-constexpr std::string_view kDivisionSql = "SELECT nID, szName, szDBConfig FROM Division";
-constexpr std::string_view kFarmSql = "SELECT nID, nDivisionID, szName, szDBConfig FROM Farm";
-constexpr std::string_view kFarmContentSql = "SELECT nFarmID, nContentID FROM FarmContent";
-// `ShardManagerID` has no column in this schema, so the field keeps its default.
-// `nListenerPort` is the port the body listens on, which is `BindPort` elsewhere.
+/// plus `Service` on `ServerBody`: the shipped schema spells the columns plainly
+/// (`ID`, `Name`, `FarmID` and so on, PRD D-52), and `Service` marks the bodies in
+/// service. The readers below keep their column indexes.
+constexpr std::string_view kModuleSql = "SELECT ID, Name FROM Module";
+constexpr std::string_view kContentSql = "SELECT ID, Name FROM Content";
+constexpr std::string_view kDivisionSql = "SELECT ID, Name, DBConfig FROM Division";
+constexpr std::string_view kFarmSql = "SELECT ID, DivisionID, Name, DBConfig FROM Farm";
+constexpr std::string_view kFarmContentSql = "SELECT FarmID, ContentID FROM FarmContent";
 constexpr std::string_view kShardSql =
-    "SELECT nID, nFarmID, nContentID, szName, szDBConfig, szLogDBConfig, nMaxUser FROM Shard";
+    "SELECT ID, FarmID, ContentID, Name, DBConfig, LogDBConfig, MaxUser, ShardManagerID FROM Shard";
 constexpr std::string_view kMachineSql =
-    "SELECT nID, nDivisionID, szName, szPublicIP, szPrivateIP FROM ServerMachine";
+    "SELECT ID, DivisionID, Name, PublicIP, PrivateIP FROM ServerMachine";
 constexpr std::string_view kBodySql =
-    "SELECT nID, nDivisionID, nFarmID, nShardID, nMachineID, nModuleID, nModuleType, "
-    "nCertifierID, nListenerPort, Service FROM ServerBody";
-// `nOutletID` is the body at the child end and `nInletID` the parent, which is the
-// direction the maintenance procedures also use.
+    "SELECT ID, DivisionID, FarmID, ShardID, MachineID, ModuleID, ModuleType, "
+    "CertifierID, BindPort, Service FROM ServerBody";
+// `ChildID` is the body at the child end and `ParentID` the certifier, which is
+// the direction the maintenance procedures also use.
 constexpr std::string_view kCordSql =
-    "SELECT nID, nOutletID, nInletID, nBindType FROM ServerCord";
+    "SELECT ID, ChildID, ParentID, BindType FROM ServerCord";
 
 }  // namespace
 
@@ -133,7 +131,7 @@ CertificationData load_certification_data(OdbcConnection& connection) {
       shard.db_config = read_text(*rows, 4);
       shard.log_db_config = read_text(*rows, 5);
       shard.max_user = read_max_user(*rows, 6);
-      // `ShardManagerID` has no column in this schema; it keeps its default.
+      shard.shard_manager_id = read_u16(*rows, 7);
       data.shards.push_back(std::move(shard));
     }
   }
@@ -201,7 +199,7 @@ bool OdbcShardStore::update_name(std::uint16_t shard_id, std::string_view name) 
                                       OdbcParameter::from_int16(static_cast<std::int16_t>(shard_id))};
   try {
     // Bound parameters, never interpolation: the name comes from a peer server.
-    connection_->execute_update("UPDATE Shard SET szName = ? WHERE nID = ?", parameters);
+    connection_->execute_update("UPDATE Shard SET Name = ? WHERE ID = ?", parameters);
     return true;
   } catch (const OdbcError& error) {
     loader_logger().error("shard name update failed", error.what());
@@ -214,7 +212,7 @@ bool OdbcShardStore::update_max_user(std::uint16_t shard_id, std::int16_t max_us
       OdbcParameter::from_int16(max_user),
       OdbcParameter::from_int16(static_cast<std::int16_t>(shard_id))};
   try {
-    connection_->execute_update("UPDATE Shard SET nMaxUser = ? WHERE nID = ?", parameters);
+    connection_->execute_update("UPDATE Shard SET MaxUser = ? WHERE ID = ?", parameters);
     return true;
   } catch (const OdbcError& error) {
     loader_logger().error("shard max-user update failed", error.what());
