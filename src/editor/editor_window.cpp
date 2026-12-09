@@ -4758,30 +4758,47 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         InvalidateRect(window, nullptr, FALSE);
       }
       return 0;
-    case WM_SETCURSOR:
+    case WM_SETCURSOR: {
       // The pointer shape is decided here, once per hover, instead of on every
-      // mouse move: an I-beam over a text box, the arrow everywhere else.
+      // mouse move: an I-beam over a text box, the arrow everywhere else. The
+      // message carries no coordinates and can arrive before `WM_MOUSEMOVE`
+      // updates `last_cursor`, so the saved position can still be the previous
+      // hover target — an I-beam stuck over a button after leaving a field,
+      // until the next move. Ask the system where the pointer is now instead.
       if (app != nullptr && LOWORD(lparam) == HTCLIENT) {
-        const D2D1_SIZE_F size = client_size(*app);
-        Field field = Field::count;
-        // A locked key box takes no text, so it must not offer the I-beam: the
-        // pointer would promise an edit the press then refuses.
-        const int form_field =
-            app->page == Page::database && app->row_form_open
-                ? row_form_field_at(*app, size, app->last_cursor)
-                : -1;
-        const bool over_form =
-            form_field >= 0 &&
-            !row_form_locked_column(*app, static_cast<std::size_t>(form_field));
-        const bool over_text =
-            over_form ||
-            (app->page == Page::configuration
-                 ? field_at(*app, size, app->last_cursor, field)
-                 : (app->page == Page::database && db_field_at(size, app->last_cursor) >= 0));
-        SetCursor(LoadCursorW(nullptr, over_text ? IDC_IBEAM : IDC_ARROW));
+        POINT screen{};
+        if (GetCursorPos(&screen) && ScreenToClient(window, &screen)) {
+          const float scale = 96.0F / static_cast<float>(app->dpi == 0 ? 96 : app->dpi);
+          const D2D1_POINT_2F cursor = D2D1::Point2F(static_cast<float>(screen.x) * scale,
+                                                      static_cast<float>(screen.y) * scale);
+          app->last_cursor = cursor;
+          const D2D1_SIZE_F size = client_size(*app);
+          Field field = Field::count;
+          // A locked key box takes no text, so it must not offer the I-beam: the
+          // pointer would promise an edit the press then refuses. The `NULL`
+          // tick at the right end of a row-form box is a button, not text either.
+          const int form_field =
+              app->page == Page::database && app->row_form_open
+                  ? row_form_field_at(*app, size, cursor)
+                  : -1;
+          const bool over_form =
+              form_field >= 0 &&
+              !row_form_locked_column(*app, static_cast<std::size_t>(form_field)) &&
+              !inside(cursor, row_form_null_rect(*app, size, form_field));
+          // The login-type segments are buttons drawn inside a field box, and a
+          // switched-off box (user/password under a Windows login) takes no
+          // text: neither may offer the I-beam.
+          const bool over_text =
+              over_form || (app->page == Page::configuration
+                                ? field_at(*app, size, cursor, field) && !is_auth_field(field) &&
+                                      field_enabled(*app, field)
+                                : (app->page == Page::database && db_field_at(size, cursor) >= 0));
+          SetCursor(LoadCursorW(nullptr, over_text ? IDC_IBEAM : IDC_ARROW));
+        }
         return TRUE;
       }
       break;
+    }
     case WM_LBUTTONDOWN:
       if (app != nullptr) {
         handle_press(*app, window, mouse_point(*app, lparam));
