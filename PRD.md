@@ -161,32 +161,32 @@ and plain HTTP on a trusted LAN (same trust model as the original).
   maintenance sub-section is anchored below it, under its own divider and caption;
   both the table list and the grid have a drawn vertical scroll bar that the wheel,
   a click on the track, and a thumb drag move. The Shard ID box, shared by both shard
-  actions, starts at `3`, the shard the attached reference script seeds (D-52).
+  actions, starts at `64` (D-29).
 
 ### FR-4 Certification graph
 
 Load, in this order, using the exact SELECT column order of the original:
 
-| Table | Columns |
-| --- | --- |
-| `Module` | `ID, Name` |
-| `Content` | `ID, Name` |
-| `Division` | `ID, Name, DBConfig` |
-| `Farm` | `ID, DivisionID, Name, DBConfig` |
-| `FarmContent` | `FarmID, ContentID` |
-| `Shard` | `ID, FarmID, ContentID, Name, DBConfig, LogDBConfig, MaxUser, ShardManagerID` |
-| `ServerMachine` | `ID, DivisionID, Name, PublicIP, PrivateIP` |
-| `ServerBody` | `ID, DivisionID, FarmID, ShardID, MachineID, ModuleID, ModuleType, CertifierID, BindPort, Service` |
-| `ServerCord` | `ID, ChildID, ParentID, BindType` |
+| Table | Columns (C# contract) | Columns (deployed `SRO_CERTIFICATION`) |
+| --- | --- | --- |
+| `Module` | `ID, Name` | `nID, szName` |
+| `Content` | `ID, Name` | `nID, szName` |
+| `Division` | `ID, Name, DBConfig` | `nID, szName, szDBConfig` |
+| `Farm` | `ID, DivisionID, Name, DBConfig` | `nID, nDivisionID, szName, szDBConfig` |
+| `FarmContent` | `FarmID, ContentID` | `nFarmID, nContentID` |
+| `Shard` | `ID, FarmID, ContentID, Name, DBConfig, LogDBConfig, MaxUser, ShardManagerID` | `nID, nFarmID, nContentID, szName, szDBConfig, szLogDBConfig, nMaxUser` |
+| `ServerMachine` | `ID, DivisionID, Name, PublicIP, PrivateIP` | `nID, nDivisionID, szName, szPublicIP, szPrivateIP` |
+| `ServerBody` | `ID, DivisionID, FarmID, ShardID, MachineID, ModuleID, ModuleType, CertifierID, BindPort` | `nID, nDivisionID, nFarmID, nShardID, nMachineID, nModuleID, nModuleType, nCertifierID, nListenerPort, Service` |
+| `ServerCord` | `ID, ChildID, ParentID, BindType` | `nID, nOutletID, nInletID, nBindType` |
 
-The shipped `database/SRO_CERTIFICATION.sql` uses these plain names and the
-unprefixed table names, matching the reference script the modules were deployed
-against (D-52). The loader runs the original column order; the position readers
-in `certification_loader.cpp` are the original ones. `Service` is the one addition
-to the original list: it marks the bodies that are in service, so a row with
-`Service = 0` is never part of the graph (D-45). `ChildID` is the body at the
-child end of a cord and `ParentID` the certifier end, matching the direction the
-maintenance procedures use.
+The right-hand column is what the loader runs, because the database the owner deploys
+spells every identifier `n…`/`sz…` (D-25). Column *order* and meaning are unchanged, so
+the position readers in `certification_loader.cpp` are the original ones. `Shard` has
+no `ShardManagerID` column there, so that field keeps its default. `nListenerPort` is
+the port the body listens on, which is `BindPort` in the C# model, and `Service` marks
+the bodies that are in service, so a row with `Service = 0` is never part of the graph
+(D-45). `nOutletID` is the child end of a cord and `nInletID` the parent, matching the
+direction the maintenance procedures use.
 
 After loading:
 
@@ -340,7 +340,7 @@ Shard update validation:
   link. Rows with no body or module id, an unknown module, or a hidden module are
   skipped. A row with `Service = 0` never reaches the graph, so the map shows the
   agents the database reports as serving rather than every spare row the schema
-  preallocates (D-45, D-52). Modules `SR_Client`, `ServiceManager`, `JmxMsgSvr`,
+  preallocates (D-25, D-45). Modules `SR_Client`, `ServiceManager`, `JmxMsgSvr`,
   `JmxMessenger`, and `SMC` are hidden by default, compared case-insensitively.
   Siblings are ordered by module name then body id.
 - The window opens in the dark theme: a six-entry tab strip (`Application`,
@@ -536,7 +536,6 @@ remaining, lock, and framing.
 | D-49 | `Stop` and `Hide` on every module card are disabled until that module is running | Owner request: the mirror of the `Start` gate in D-47. `card_button_enabled` now owns all four actions for a body id — `Browse` is always enabled, `Start` requires a stopped module, and `Stop`/`Hide` (including the `Unhide` label for hidden windows) require `ModuleState::running`. The SMC card uses the same rule through its reserved key. Because paint, hover, and click all call that one predicate, a disabled button is greyed, never lights on hover, and posts no action; stopping a module or having it exit on its own greys `Stop`/`Hide` and re-enables `Start` in the same frame. The map's `Start all`/`Stop all`/`Hide all` pills and the action handlers are untouched. No packet, opcode, database, or configuration behavior changes. |
 | D-50 | A module opened outside the cluster is detected and its node card becomes controllable | Owner request. The one-second clock tick now samples the process list with `CreateToolhelp32Snapshot`. For every serving body (and SMC) that has no live process tracked yet, the dashboard matches the process image name against `<module>.exe` and against the basename of any `Config/Modules.json` override, confirming the latter by full image path so an unrelated process with the same name is not adopted. When several copies share an image name the newest pid wins, so the process the operator just opened is the one adopted. A match creates a `ModuleState` with `owned = false` and no process handle: the monitor lights, `Start` greys out, and `Stop`/`Hide` follow the same enable rule as dashboard-launched modules. `Stop` opens a short-lived `PROCESS_TERMINATE` handle only for the clicked external pid; `Hide` already works from the pid alone. The next ticks clear the state when that pid disappears, and shutdown never terminates adopted processes because no owned handle exists. The card text reads `running outside cluster, pid N` for an adopted process, so the distinction from `running, pid N` survives (D-20). A per-process name lookup and a `SYNCHRONIZE` probe on each tick keep the display honest when an external module exits. No packet, opcode, database, or configuration behavior changes. |
 | D-51 | The product version is `1.2.0`, taken from one constant, and both window titles print it | Owner request: the dashboard title read `GenZCert — Certification cluster` and named no version, so a screenshot could not say which build it came from. The product version was also stated three times (`project(... VERSION 0.1.0 ...)`, `kVersion` in `main.cpp`, and a literal in the editor's entry point) and nothing bound the copies together. `src/common/version.hpp` now holds `replace::common::kVersion = "1.2.0"`, and the server entry point, the editor entry point, and both window titles read it. The dashboard title is `GenZCert 1.2.0`; the editor's is `GenZCert 1.2.0 — Configuration`, matching the `—` separator the old titles used. CMake's project version is raised to `1.2.0` for the build metadata, and the comment on the header says the two must stay in step. The `Application` tab's `Version` row and the editor sidebar print the same string, so they can no longer disagree with the title. No packet, opcode, database, or configuration behavior changes. |
-| D-52 | The shipped database is the attached reference script, with only the agent-count and shard features added | Owner correction: the attached Replace.Certification 1.1.0.0 `SRO_CERTIFICATION.sql` is the main reference, not the iSRO/live deployment values. The server modules and the game client log in against the reference `SRO_CERTIFICATION.sql` (Replace.Certification 1.1.0.0), but not against the recent database. Inspection found three compounding causes. (a) Schema split: the reference script spells columns plainly (`ID`, `Name`, `BindPort`, `ChildID`/`ParentID`, `ShardManagerID`) on unprefixed tables, while the shipped script used the `nID`/`szName` spellings of D-25 and the live database actually carried underscore-prefixed tables (`_Module`, `_ServerBody`, …) that neither the loader's `FROM Module` nor the shipped script's procedures matched, so the graph could not load from the deployed database at all. (b) Seed-data split: an earlier draft copied the deployment/iSRO seed (Division/Farm/Content 65, Shard 323, LAN machine addresses) into the shipped script. The owner corrected this: the attached reference values govern — Division 22, Farm 20, FarmContent (20, 22), Shard 3 `TestShard` with MaxUser 1000, Certification Manager `127.0.0.1`, `VSERVER` `0.0.0.0`, bodies 1–9, and the eleven reference cords. (c) The recent live database also carried defects that must not be copied into the seed: a second shard row (324) that no body references, machine 2's private IP recorded as `196.168.1.120`, and the certification machine recorded as `192.168.1.101` while every module's `Server.cfg` presents `192.168.1.120` — and registration only certifies a module whose presented IP equals `machine.ip(cord.bind_type)`, so a wrong machine IP or bind type refuses the module and the client never reaches its shard. The shipped script therefore starts from the attached reference text and keeps its schema, seed rows, graph, ports, connection-string samples, and foreign keys as the baseline (plain names, composite `FarmContent` key, `ShardManagerID` with its foreign key, `IDENTITY` keys, full foreign keys, private-bind cords). The only additions are the deployed features: `Service` columns on `ServerBody`/`ServerCord`; inactive spare agent bodies 10–16 (ports 15886–15892) and game bodies 17–23 (ports 15893–15899) continuing the reference port sequence, with their cords; and the `_UpdateAgentCount`, `_UpdateShardName`, and `_UpdateShardMaxUser` procedures rewritten to the plain column names (procedure names and parameter names unchanged, so the editor's calls and messages are untouched). Agent slots are body 8 then 10–16 and game slots are body 9 then 17–23, so count 1 reproduces the reference active graph exactly (9 bodies, 11 cords), count 2 gives 11 bodies and 18 cords, and count 8 gives 23 bodies and 102 cords. No `_Get*List` procedures are shipped, because the reference has none and neither the loader nor the editor calls them. The `DBConfig` strings are the attached reference samples; replace their server and credentials for a real deployment. The loader selects the plain names in the original order plus `ShardManagerID` and `Service`, the editor's table specs key on `ID`, and its shard-id box starts at 3. This supersedes D-25, the shard-id default in D-29, and the schema-name premises of D-42 and D-44. No wire byte changes: column names are read-only SQL, and at agent count 1 the graph the acknowledge serializes is the reference graph in the same order. |
 Bug compatibility is intentional: `0x631C` produces no reply; `0x6003` does not
 compare the requested IP with the socket peer (TODO in the original); the
 certification body is moved last; empty tables only log Fatal.

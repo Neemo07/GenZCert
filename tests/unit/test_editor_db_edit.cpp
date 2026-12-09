@@ -34,12 +34,12 @@ TEST_CASE("Every table the editor opens has a key to identify a row") {
     const TableSpec spec = table_spec(name);
     CHECK(spec.name == name);
     CHECK(!spec.key_columns.empty());
-    // The shipped `database/SRO_CERTIFICATION.sql` declares `ID` as the primary
+    // The shipped `database/SRO_CERTIFICATION.sql` declares `nID` as the primary
     // key of every table but the composite one, so a spec naming anything else
     // would leave every cell editable and every write pointing at a column that
     // does not exist.
     if (name != "FarmContent") {
-      CHECK_EQ(spec.key_columns[0], std::string("ID"));
+      CHECK_EQ(spec.key_columns[0], std::string("nID"));
     }
   }
 
@@ -54,16 +54,16 @@ TEST_CASE("An unknown table has no key, so it cannot be written") {
   const TableSpec spec = table_spec("NotATable");
   CHECK(spec.key_columns.empty());
 
-  const std::vector<std::string> columns{"ID", "Name"};
+  const std::vector<std::string> columns{"nID", "Name"};
   CHECK(update_statement(spec, "Name", columns) == std::nullopt);
 }
 
 TEST_CASE("An update statement parameterises the value and the key") {
   const TableSpec spec = table_spec("ServerBody");
-  const std::vector<std::string> columns{"ID", "ModuleType"};
+  const std::vector<std::string> columns{"nID", "ModuleType"};
   const std::optional<std::string> sql = update_statement(spec, "ModuleType", columns);
   CHECK(sql.has_value());
-  CHECK_EQ(*sql, std::string("UPDATE [ServerBody] SET [ModuleType] = ? WHERE [ID] = ?"));
+  CHECK_EQ(*sql, std::string("UPDATE [ServerBody] SET [ModuleType] = ? WHERE [nID] = ?"));
 }
 
 TEST_CASE("A composite key produces two equality terms") {
@@ -77,9 +77,9 @@ TEST_CASE("A composite key produces two equality terms") {
 
 TEST_CASE("Key columns are not editable") {
   const TableSpec spec = table_spec("Shard");
-  const std::vector<std::string> columns{"ID", "MaxUser"};
-  CHECK(update_statement(spec, "ID", columns) == std::nullopt);
-  CHECK(update_statement(spec, "MaxUser", columns).has_value());
+  const std::vector<std::string> columns{"nID", "nMaxUser"};
+  CHECK(update_statement(spec, "nID", columns) == std::nullopt);
+  CHECK(update_statement(spec, "nMaxUser", columns).has_value());
 }
 
 TEST_CASE("An edit locks a key column and an insert does not") {
@@ -87,7 +87,7 @@ TEST_CASE("An edit locks a key column and an insert does not") {
   // insert must name it: the schema's keys are plain NOT NULL integers with no
   // identity, so locking them would make those tables impossible to add to.
   const TableSpec spec = table_spec("Division");
-  const std::vector<std::string> columns{"ID", "Name", "DBConfig"};
+  const std::vector<std::string> columns{"nID", "szName", "szDBConfig"};
   CHECK(row_form_locked_column(spec, columns, 0, false));
   CHECK(!row_form_locked_column(spec, columns, 1, false));
   CHECK(!row_form_locked_column(spec, columns, 0, true));
@@ -105,7 +105,7 @@ TEST_CASE("An edit locks a key column and an insert does not") {
 
 TEST_CASE("A column the result set does not carry is refused") {
   const TableSpec spec = table_spec("Shard");
-  const std::vector<std::string> columns{"ID", "MaxUser"};
+  const std::vector<std::string> columns{"nID", "nMaxUser"};
   CHECK(update_statement(spec, "NotAColumn", columns) == std::nullopt);
 }
 
@@ -113,8 +113,8 @@ TEST_CASE("A cell cannot inject SQL through its column name") {
   // The column is validated against the result set, so a hostile name never
   // reaches the statement even though identifiers are bracket-quoted.
   const TableSpec spec = table_spec("Shard");
-  const std::vector<std::string> columns{"ID", "MaxUser"};
-  CHECK(update_statement(spec, "MaxUser; DROP TABLE Shard", columns) == std::nullopt);
+  const std::vector<std::string> columns{"nID", "nMaxUser"};
+  CHECK(update_statement(spec, "nMaxUser; DROP TABLE Shard", columns) == std::nullopt);
 }
 
 TEST_CASE("The NULL sentinel is recognised exactly") {
@@ -140,14 +140,14 @@ TEST_CASE("An insert statement names only the filled columns") {
   // Empty cells are omitted rather than written as empty values, so an identity
   // column or one with a default keeps the server's value.
   const TableSpec spec = table_spec("Module");
-  const std::optional<std::string> sql = insert_statement(spec, {"ID", "Name"});
+  const std::optional<std::string> sql = insert_statement(spec, {"nID", "szName"});
   CHECK(sql.has_value());
-  CHECK_EQ(*sql, std::string("INSERT INTO [Module] ([ID], [Name]) VALUES (?, ?)"));
+  CHECK_EQ(*sql, std::string("INSERT INTO [Module] ([nID], [szName]) VALUES (?, ?)"));
 
   // One column is a valid row as long as the rest have defaults.
-  const std::optional<std::string> single = insert_statement(spec, {"Name"});
+  const std::optional<std::string> single = insert_statement(spec, {"szName"});
   CHECK(single.has_value());
-  CHECK_EQ(*single, std::string("INSERT INTO [Module] ([Name]) VALUES (?)"));
+  CHECK_EQ(*single, std::string("INSERT INTO [Module] ([szName]) VALUES (?)"));
 }
 
 TEST_CASE("An insert into a table the editor does not know is refused") {
@@ -160,9 +160,9 @@ TEST_CASE("An insert into a table the editor does not know is refused") {
 
 TEST_CASE("An insert statement brackets a hostile column name") {
   const TableSpec spec = table_spec("Module");
-  const std::optional<std::string> sql = insert_statement(spec, {"Name] ; DROP TABLE Module --"});
+  const std::optional<std::string> sql = insert_statement(spec, {"szName] ; DROP TABLE Module --"});
   CHECK(sql.has_value());
-  CHECK_EQ(*sql, std::string("INSERT INTO [Module] ([Name]] ; DROP TABLE Module --]) VALUES (?)"));
+  CHECK_EQ(*sql, std::string("INSERT INTO [Module] ([szName]] ; DROP TABLE Module --]) VALUES (?)"));
 }
 
 TEST_CASE("An inconsistent insert row is refused before the driver is asked") {
@@ -172,7 +172,7 @@ TEST_CASE("An inconsistent insert row is refused before the driver is asked") {
 
   InsertRequest mismatched;
   mismatched.spec = table_spec("Module");
-  mismatched.columns = {"ID", "Name"};
+  mismatched.columns = {"nID", "szName"};
   mismatched.values = {"99"};
   const replace::editor::InsertReport size_report = insert_row(connection, mismatched);
   CHECK(!size_report.ok);
@@ -197,19 +197,19 @@ TEST_CASE("A whole-row update names every changed column in one statement") {
   // The row form saves through this, so one row cannot be half applied: either
   // every changed column is written or the statement is refused whole.
   const TableSpec spec = table_spec("Shard");
-  const std::vector<std::string> columns{"ID", "Name", "MaxUser"};
+  const std::vector<std::string> columns{"nID", "szName", "nMaxUser"};
   const std::optional<std::string> sql =
-      update_statement(spec, std::vector<std::string>{"Name", "MaxUser"}, columns);
+      update_statement(spec, std::vector<std::string>{"szName", "nMaxUser"}, columns);
   CHECK(sql.has_value());
-  CHECK_EQ(*sql, std::string("UPDATE [Shard] SET [Name] = ?, [MaxUser] = ? WHERE [ID] = ?"));
+  CHECK_EQ(*sql, std::string("UPDATE [Shard] SET [szName] = ?, [nMaxUser] = ? WHERE [nID] = ?"));
 }
 
 TEST_CASE("A whole-row update refuses a key column and a column it does not carry") {
   const TableSpec spec = table_spec("Shard");
-  const std::vector<std::string> columns{"ID", "Name", "MaxUser"};
+  const std::vector<std::string> columns{"nID", "szName", "nMaxUser"};
 
   // Writing the key would move the row out from under everything that points at it.
-  CHECK(update_statement(spec, std::vector<std::string>{"ID", "Name"}, columns) ==
+  CHECK(update_statement(spec, std::vector<std::string>{"nID", "szName"}, columns) ==
         std::nullopt);
   CHECK(update_statement(spec, std::vector<std::string>{"NotAColumn"}, columns) ==
         std::nullopt);
@@ -221,7 +221,7 @@ TEST_CASE("A delete names the whole key and nothing else") {
   const TableSpec shard = table_spec("Shard");
   const std::optional<std::string> single = delete_statement(shard);
   CHECK(single.has_value());
-  CHECK_EQ(*single, std::string("DELETE FROM [Shard] WHERE [ID] = ?"));
+  CHECK_EQ(*single, std::string("DELETE FROM [Shard] WHERE [nID] = ?"));
 
   // A composite key keeps both parts, so a delete cannot take more than one row.
   const std::optional<std::string> composite = delete_statement(table_spec("FarmContent"));
@@ -272,12 +272,12 @@ TEST_CASE("A whole-row write refuses a half-built request") {
   // these is a request the form could build only by losing a column, and writing
   // one would silently drop a value the operator typed.
   replace::common::db::OdbcConnection connection;
-  const std::vector<std::string> columns{"ID", "Name", "MaxUser"};
+  const std::vector<std::string> columns{"nID", "szName", "nMaxUser"};
 
   RowWriteRequest short_values;
   short_values.spec = table_spec("Shard");
   short_values.columns = columns;
-  short_values.set_columns = {"Name", "MaxUser"};
+  short_values.set_columns = {"szName", "nMaxUser"};
   short_values.loaded_values = {"Shard 1"};
   short_values.new_values = {"Shard 2", "100"};
   const replace::editor::CellWriteReport short_report = write_row(connection, short_values);
@@ -287,7 +287,7 @@ TEST_CASE("A whole-row write refuses a half-built request") {
   RowWriteRequest key_column;
   key_column.spec = table_spec("Shard");
   key_column.columns = columns;
-  key_column.set_columns = {"ID"};
+  key_column.set_columns = {"nID"};
   key_column.loaded_values = {"1"};
   key_column.new_values = {"2"};
   CHECK(write_row(connection, key_column).outcome == replace::editor::WriteOutcome::rejected);
@@ -295,7 +295,7 @@ TEST_CASE("A whole-row write refuses a half-built request") {
   RowWriteRequest unaddressable;
   unaddressable.spec = table_spec("Shard");
   unaddressable.columns = columns;
-  unaddressable.set_columns = {"Name"};
+  unaddressable.set_columns = {"szName"};
   unaddressable.loaded_values = {"Shard 1"};
   unaddressable.new_values = {"Shard 2"};
   unaddressable.key_values = {"one"};
@@ -311,7 +311,7 @@ TEST_CASE("An insert can bind SQL NULL for a ticked column") {
 
   InsertRequest request;
   request.spec = table_spec("Shard");
-  request.columns = {"Name"};
+  request.columns = {"szName"};
   request.values = {"NULL"};
   request.nulls = {true};
   const replace::editor::InsertReport report = insert_row(connection, request);

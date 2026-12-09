@@ -182,12 +182,12 @@ void open_browse_connection(replace::common::db::OdbcConnection& connection,
 
 TableSpec table_spec(std::string_view name) {
   // Keys as the schema declares them. `FarmContent` is keyed by its two ids and
-  // every other table by `ID`; `ServerCord` is a graph edge, so its key is its own
+  // every other table by `nID`; `ServerCord` is a graph edge, so its key is its own
   // id rather than the pair it connects.
   if (name == "Module" || name == "Content" || name == "Division" || name == "Farm" ||
       name == "Shard" || name == "ServerMachine" || name == "ServerBody" ||
       name == "ServerCord") {
-    return TableSpec{std::string(name), {"ID"}};
+    return TableSpec{std::string(name), {"nID"}};
   }
   if (name == "FarmContent") {
     return TableSpec{std::string(name), {"FarmID", "ContentID"}};
@@ -496,7 +496,7 @@ MaintenanceReport run_maintenance(replace::common::db::OdbcConnection& connectio
   using replace::common::db::OdbcError;
   using replace::common::db::OdbcParameter;
 
-  // `Shard.ID` and `@nMaxUser` are `smallint` in the schema the procedures
+  // `_Shard.nID` and `@nMaxUser` are `smallint` in the schema the procedures
   // were written for, so the whole range is accepted and nothing beyond it.
   constexpr int kSmallIntMin = 0;
   constexpr int kSmallIntMax = 32767;

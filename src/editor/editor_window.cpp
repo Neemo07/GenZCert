@@ -269,7 +269,7 @@ struct App final {
   /// Shard-maintenance inputs. They drive the three stored procedures rather than
   /// a cell, so they live beside `table`, not in it.
   std::string maint_agent_count = "1";
-  std::string maint_shard_id = "3";
+  std::string maint_shard_id = "64";
   std::string maint_max_user = "1000";
   std::string maint_shard_name;
 

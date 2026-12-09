@@ -277,13 +277,9 @@ approved deviations.
 - No real SRO client or production traffic was available; those paths remain
   unverified (see `PRD.md` §9). Module start/stop/hide was exercised with
   stand-in executables.
-- The shipped `database/SRO_CERTIFICATION.sql` is the attached Replace.Certification
-  1.1.0.0 reference script (plain table/column names and seed data), plus only the
-  `Service` flags, spare agent/game slots, and `_UpdateAgentCount` /
-  `_UpdateShardName` / `_UpdateShardMaxUser` procedures. A database created from an
-  earlier copy (the `nID`/`szName` spellings, or underscore-prefixed tables) is not
-  compatible: drop it and recreate it from the script. Its `DBConfig` strings are the
-  reference samples; replace their server and credentials before starting the modules.
+- The shipped `database/SRO_CERTIFICATION.sql` names the tables its procedures
+  use; a database created from an earlier copy fails with `Invalid object name`
+  until the script is re-run against it.
 - `config/Certification.json` is the tracked placeholder sample. Replace the
   `CHANGE_ME` values and keep database credentials out of source control.
 
